@@ -52,17 +52,19 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-export async function signSession(secret: string, s: Session): Promise<string> {
-  const payload = b64url(enc.encode(JSON.stringify(s)));
-  return `${payload}.${b64url(await mac(secret, payload))}`;
+// The purpose is part of the MAC input, so a token minted for one cookie can never be
+// replayed as another (e.g. a pending-2FA token as a session).
+async function signToken(secret: string, purpose: string, body: object): Promise<string> {
+  const payload = b64url(enc.encode(JSON.stringify(body)));
+  return `${payload}.${b64url(await mac(secret, `${purpose}.${payload}`))}`;
 }
 
-export async function verifySession(secret: string, token: string, nowMs: number): Promise<Session | null> {
+async function verifyToken(secret: string, purpose: string, token: string, nowMs: number): Promise<Record<string, unknown> | null> {
   const dot = token.indexOf('.');
   if (dot <= 0 || dot !== token.lastIndexOf('.')) return null;
   const payload = token.slice(0, dot);
   const sig = fromB64url(token.slice(dot + 1));
-  if (!sig || !timingSafeEqual(sig, await mac(secret, payload))) return null;
+  if (!sig || !timingSafeEqual(sig, await mac(secret, `${purpose}.${payload}`))) return null;
   const raw = fromB64url(payload);
   if (!raw) return null;
   let s: unknown;
@@ -72,11 +74,82 @@ export async function verifySession(secret: string, token: string, nowMs: number
     return null;
   }
   if (!s || typeof s !== 'object') return null;
-  const { sid, uid, email, role, exp } = s as Record<string, unknown>;
+  const body = s as Record<string, unknown>;
+  if (typeof body.exp !== 'number' || body.exp * 1000 <= nowMs) return null;
+  return body;
+}
+
+export function signSession(secret: string, s: Session): Promise<string> {
+  return signToken(secret, 'session', s);
+}
+
+export async function verifySession(secret: string, token: string, nowMs: number): Promise<Session | null> {
+  const s = await verifyToken(secret, 'session', token, nowMs);
+  if (!s) return null;
+  const { sid, uid, email, role, exp } = s;
   if (typeof sid !== 'string' || !sid || typeof uid !== 'number' || typeof email !== 'string' || typeof exp !== 'number') return null;
   if (role !== 'admin' && role !== 'member') return null;
-  if (exp * 1000 <= nowMs) return null;
   return { sid, uid, email, role, exp };
+}
+
+// Pending 2FA step: holds the gateway's temp_token between the password step and the code
+// step, so the single-use Turnstile token is not needed twice. The temp_token is encrypted
+// (AES-GCM, key derived from SESSION_SECRET via HKDF) so the browser cannot read it, and the
+// whole cookie is HMAC-signed.
+export const PENDING_COOKIE = 'ext_pending';
+export const PENDING_TTL_SECONDS = 5 * 60;
+export type Pending = { pid: string; email: string; exp: number; tempToken: string };
+
+const aesKeyCache = new Map<string, Promise<CryptoKey>>();
+function aesKey(secret: string): Promise<CryptoKey> {
+  let key = aesKeyCache.get(secret);
+  if (!key) {
+    key = crypto.subtle
+      .importKey('raw', enc.encode(secret), 'HKDF', false, ['deriveKey'])
+      .then((base) =>
+        crypto.subtle.deriveKey(
+          { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('sub2api-ext'), info: enc.encode('ext_pending temp_token v1') },
+          base,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['encrypt', 'decrypt'],
+        ),
+      );
+    aesKeyCache.set(secret, key);
+  }
+  return key;
+}
+
+export async function signPending(secret: string, email: string, tempToken: string, nowMs: number): Promise<string> {
+  const pid = newSessionId();
+  const exp = Math.floor(nowMs / 1000) + PENDING_TTL_SECONDS;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(pid) }, await aesKey(secret), enc.encode(tempToken)),
+  );
+  return signToken(secret, 'pending', { pid, email, exp, iv: b64url(iv), ct: b64url(ct) });
+}
+
+export async function verifyPending(secret: string, token: string, nowMs: number): Promise<Pending | null> {
+  const p = await verifyToken(secret, 'pending', token, nowMs);
+  if (!p || typeof p.pid !== 'string' || typeof p.email !== 'string' || typeof p.iv !== 'string' || typeof p.ct !== 'string') return null;
+  const iv = fromB64url(p.iv);
+  const ct = fromB64url(p.ct);
+  if (!iv || !ct) return null;
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(p.pid) }, await aesKey(secret), ct);
+    return { pid: p.pid, email: p.email, exp: p.exp as number, tempToken: new TextDecoder().decode(pt) };
+  } catch {
+    return null;
+  }
+}
+
+export function pendingCookie(value: string): string {
+  return `${PENDING_COOKIE}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/api/; Max-Age=${PENDING_TTL_SECONDS}`;
+}
+
+export function clearPendingCookie(): string {
+  return `${PENDING_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/api/; Max-Age=0`;
 }
 
 export function readCookie(request: Request, name: string): string | null {

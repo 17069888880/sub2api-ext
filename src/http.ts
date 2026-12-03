@@ -20,6 +20,8 @@ export const MSG = {
   tooManyAttempts: '登录尝试次数过多，请 15 分钟后再试。',
   gatewayBusy: '网关繁忙，请稍后再试。',
   captchaRequired: '网关已开启人机验证，暂时无法在此登录，请联系管理员。',
+  captchaFailed: '人机验证未通过，请重试',
+  totpExpired: '两步验证已过期，请重新登录。',
   gatewayUnavailable: '暂时无法连接网关，请稍后重试。',
   gatewayDataUnavailable: '暂时无法获取账号数据，请稍后重试。',
   serverMisconfigured: '服务配置不完整，请联系管理员。',
@@ -39,6 +41,7 @@ export class HttpError extends Error {
     readonly status: number,
     message: string,
     readonly extra: Record<string, unknown> = {},
+    readonly cookies: string[] = [],
   ) {
     super(message);
   }
@@ -59,7 +62,9 @@ export function json(body: unknown, status = 200, headers: HeadersInit = {}): Re
 }
 
 export function errorResponse(err: HttpError): Response {
-  return json({ error: err.message, ...err.extra }, err.status);
+  const res = json({ error: err.message, ...err.extra }, err.status);
+  for (const c of err.cookies) res.headers.append('set-cookie', c);
+  return res;
 }
 
 export const MAX_BODY_BYTES = 16 * 1024;

@@ -76,7 +76,7 @@ test('2FA: 428 first, wrong code 428 again, then success', async () => {
   const r1 = await t.login('twofa@example.com', 'pw-2fa');
   assert.equal(r1.status, 428);
   assert.equal(r1.body.need_totp, true);
-  assert.ok(!JSON.stringify(r1.body).includes('tmp-'), 'temp token never reaches the browser');
+  assert.ok(!JSON.stringify(r1.body).includes('tmp-SECRET'), 'temp token never reaches the browser');
 
   const bad = await t.login('twofa@example.com', 'pw-2fa', { totp_code: '000000' });
   assert.equal(bad.status, 428);
@@ -89,7 +89,7 @@ test('2FA: 428 first, wrong code 428 again, then success', async () => {
   assert.equal(ok.status, 200);
   assert.equal(ok.body.user.role, 'admin');
   const twofaCall = t.gw.calls.find((c) => c.path === '/api/v1/auth/login/2fa' && c.body && (c.body as { totp_code: string }).totp_code === '123456');
-  assert.deepEqual(twofaCall!.body, { temp_token: 'tmp-4', totp_code: '123456' });
+  assert.deepEqual(twofaCall!.body, { temp_token: 'tmp-SECRET-4', totp_code: '123456' });
 });
 
 test('failed logins are rate limited per client IP', async () => {

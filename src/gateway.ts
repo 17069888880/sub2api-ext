@@ -36,6 +36,7 @@ export type LoginResult =
   | { kind: 'need_totp'; tempToken: string }
   | { kind: 'error'; status: number; reason: string; step: 'password' | '2fa' };
 
+const JSON_HEADERS = { 'content-type': 'application/json', accept: 'application/json' };
 const PAGE_SIZE = 100; // the scoped-key list silently falls back to 20 above 100
 const USAGE_CHUNK = 100; // usage/batch rejects more than 100 ids
 const MAX_PAGES = 200;
@@ -82,23 +83,40 @@ export class GatewayClient {
 
   // POST /api/v1/auth/login, then /login/2fa when a code is supplied. Gateway statuses are
   // returned (not thrown) so the caller can tell bad credentials from an outage.
-  async login(email: string, password: string, totpCode?: string): Promise<LoginResult> {
-    const headers = { 'content-type': 'application/json', accept: 'application/json' };
-    const first = await this.call<{ access_token?: string; requires_2fa?: boolean; temp_token?: string }>(
-      '/api/v1/auth/login',
-      { method: 'POST', headers, body: JSON.stringify({ email, password }) },
-    );
-    const step = loginStep(first.status, first.body, 'password');
-    if (step.kind !== 'need_totp' || !totpCode) return step;
-    const second = await this.call<{ access_token?: string }>('/api/v1/auth/login/2fa', {
+  async login(email: string, password: string, opts: { totpCode?: string; turnstileToken?: string } = {}): Promise<LoginResult> {
+    const body: Record<string, string> = { email, password };
+    if (opts.turnstileToken) body.turnstile_token = opts.turnstileToken;
+    const first = await this.call<{ access_token?: string; requires_2fa?: boolean; temp_token?: string }>('/api/v1/auth/login', {
       method: 'POST',
-      headers,
-      body: JSON.stringify({ temp_token: step.tempToken, totp_code: totpCode }),
+      headers: JSON_HEADERS,
+      body: JSON.stringify(body),
     });
-    const result = loginStep(second.status, second.body, '2fa');
+    const step = loginStep(first.status, first.body, 'password');
+    if (step.kind !== 'need_totp' || !opts.totpCode) return step;
+    return this.login2fa(step.tempToken, opts.totpCode);
+  }
+
+  async login2fa(tempToken: string, totpCode: string): Promise<LoginResult> {
+    const res = await this.call<{ access_token?: string }>('/api/v1/auth/login/2fa', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ temp_token: tempToken, totp_code: totpCode }),
+    });
+    const result = loginStep(res.status, res.body, '2fa');
     // A second 2FA prompt here would be a gateway bug; treat it as an outage, not a loop.
     if (result.kind === 'need_totp') throw new GatewayError('2fa step asked for 2fa again');
     return result;
+  }
+
+  // Public, unauthenticated settings; only the Turnstile fields are used.
+  async turnstileSiteKey(): Promise<string | null> {
+    const { status, body } = await this.call<{ turnstile_enabled?: boolean; turnstile_site_key?: string }>(
+      '/api/v1/settings/public',
+      { headers: { accept: 'application/json' } },
+    );
+    if (status !== 200 || body.code !== 0 || !body.data) throw new GatewayError(`/settings/public: status ${status}`);
+    const key = body.data.turnstile_site_key;
+    return body.data.turnstile_enabled === true && typeof key === 'string' && key ? key : null;
   }
 
   async me(accessToken: string): Promise<GatewayUser> {

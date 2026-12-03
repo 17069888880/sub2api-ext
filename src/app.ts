@@ -6,7 +6,12 @@ import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
 import {
   COOKIE_NAME,
+  PENDING_COOKIE,
   clearCookie,
+  clearPendingCookie,
+  pendingCookie,
+  signPending,
+  verifyPending,
   newSessionId,
   readCookie,
   sessionCookie,
@@ -34,6 +39,7 @@ type Ctx = {
   gw: GatewayClient;
   now: () => number;
   cache: AccountCache;
+  siteKey: { current: SiteKeyCache };
 };
 
 const isLocalOrigin = (o: string) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o);
@@ -104,57 +110,86 @@ function parseNote(v: unknown): string | undefined {
 }
 
 async function login(ctx: Ctx): Promise<Response> {
-  const { db, gw, request } = ctx;
+  const { db, gw, request, env } = ctx;
   const body = await readJson(request);
-  const email = typeof body.email === 'string' ? body.email.trim() : '';
-  const password = typeof body.password === 'string' ? body.password : '';
   const totp = typeof body.totp_code === 'string' ? body.totp_code.trim() : '';
-  if (!email || !password || email.length > 254 || password.length > 1024) {
-    throw new HttpError(400, MSG.credentialsRequired);
-  }
   if (totp && !/^\d{6}$/.test(totp)) throw new HttpError(428, MSG.badTotpFormat, { need_totp: true });
+  const turnstile = body.turnstile_token;
+  if (turnstile !== undefined && turnstile !== null && (typeof turnstile !== 'string' || turnstile.length > 4096)) {
+    throw new HttpError(400, MSG.badRequest);
+  }
+
+  // A code submitted while a pending 2FA cookie is valid finishes that login directly with the
+  // stored temp_token: the Turnstile token was single-use, so the password step is not repeated.
+  const pendingRaw = readCookie(request, PENDING_COOKIE);
+  const pending = pendingRaw ? await verifyPending(env.SESSION_SECRET, pendingRaw, ctx.now()) : null;
+  const staleCookies = pendingRaw && !pending ? [clearPendingCookie()] : [];
+  const usePending = Boolean(totp && pending);
+
+  const email = usePending ? pending!.email : typeof body.email === 'string' ? body.email.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!usePending) {
+    if (totp && !password && pendingRaw) throw new HttpError(401, MSG.totpExpired, {}, staleCookies);
+    if (!email || !password || email.length > 254 || password.length > 1024) {
+      throw new HttpError(400, MSG.credentialsRequired, {}, staleCookies);
+    }
+  }
+  const fail = (status: number, msg: string, extra: Record<string, unknown> = {}, cookies: string[] = []) =>
+    new HttpError(status, msg, extra, [...staleCookies, ...cookies]);
 
   // The attempt is recorded before the gateway call and stays counted unless it ends in a
-  // genuine success or a gateway outage. Every other answer (wrong password, wrong code,
-  // a 2FA prompt, disabled user, no access) counts, so none of them can be probed for free.
+  // genuine success or a gateway outage. Every other answer (wrong password, wrong code, failed
+  // captcha, a 2FA prompt, disabled user, no access) counts, so none of them can be probed for free.
   const ip = clientKey(request.headers.get('cf-connecting-ip') || 'unknown');
   const attempt = await db.beginAttempt(ip, email.toLowerCase(), ctx.now());
   let counted = true;
   try {
     if (attempt.byIp > MAX_ATTEMPTS_PER_IP || attempt.byEmail > MAX_ATTEMPTS_PER_EMAIL) {
       counted = false; // a blocked attempt must not extend the lockout
-      throw new HttpError(429, MSG.tooManyAttempts);
+      throw fail(429, MSG.tooManyAttempts);
     }
 
-    const result = await gw.login(email, password, totp || undefined);
-    if (result.kind === 'need_totp') throw new HttpError(428, MSG.needTotp, { need_totp: true });
+    const result = usePending
+      ? await gw.login2fa(pending!.tempToken, totp)
+      : await gw.login(email, password, { totpCode: totp || undefined, turnstileToken: turnstile || undefined });
+    if (result.kind === 'need_totp') {
+      const token = await signPending(env.SESSION_SECRET, email, result.tempToken, ctx.now());
+      throw fail(428, MSG.needTotp, { need_totp: true }, [pendingCookie(token)]);
+    }
     if (result.kind === 'error') {
       const { status, reason, step } = result;
       if (status === 429) {
-        counted = false; // the gateway's limiter answered before checking anything
-        throw new HttpError(429, MSG.gatewayBusy);
+        // The gateway's per-IP limiter answers before checking anything; its TOTP limit is per user.
+        if (!reason.startsWith('TOTP_')) counted = false;
+        throw fail(429, reason.startsWith('TOTP_') ? MSG.tooManyAttempts : MSG.gatewayBusy);
       }
-      if (/TURNSTILE|CAPTCHA/i.test(reason)) throw new GatewayError(`captcha: ${reason}`);
-      if (step === '2fa') throw new HttpError(428, MSG.badTotp, { need_totp: true });
-      if (reason === 'USER_NOT_ACTIVE') throw new HttpError(403, MSG.userDisabled);
-      if (status === 403) throw new HttpError(403, MSG.noAccess);
-      throw new HttpError(401, MSG.badCredentials);
+      if (reason.startsWith('TURNSTILE_')) throw fail(400, MSG.captchaFailed, { need_captcha: true });
+      if (/CAPTCHA/i.test(reason)) throw new GatewayError(`captcha: ${reason}`); // tencent/aliyun: cannot pass
+      if (step === '2fa') {
+        // The gateway answers an unknown/expired temp_token with a reason-less 400.
+        if (usePending && !reason) throw fail(401, MSG.totpExpired, {}, [clearPendingCookie()]);
+        throw fail(428, MSG.badTotp, { need_totp: true }); // pending cookie kept until it expires
+      }
+      if (reason === 'USER_NOT_ACTIVE') throw fail(403, MSG.userDisabled);
+      if (status === 403) throw fail(403, MSG.noAccess);
+      throw fail(401, MSG.badCredentials);
     }
 
+    const done = pendingRaw ? [clearPendingCookie()] : [];
     const user = await gw.me(result.accessToken);
-    if (user.status && user.status !== 'active') throw new HttpError(403, MSG.userDisabled);
+    if (user.status && user.status !== 'active') throw fail(403, MSG.userDisabled, {}, done);
     const now = ctx.now();
     let role: Session['role'];
     if (user.role === 'admin') {
       role = 'admin';
     } else {
       const m = await db.memberByEmail(user.email);
-      if (!m || m.enabled !== 1) throw new HttpError(403, MSG.noAccess);
+      if (!m || m.enabled !== 1) throw fail(403, MSG.noAccess, {}, done);
       // The member row is bound to the first gateway user that logs in with its email; a
       // different gateway user (e.g. the email was re-registered) is refused until an admin resets it.
       if (!(await db.bindAndRecordLogin(m.id, user.id, now))) {
         await db.audit(user.email, 'login.denied', { reason: 'binding_mismatch', member_id: m.id, uid: user.id, ip }, now);
-        throw new HttpError(403, MSG.noAccess);
+        throw fail(403, MSG.noAccess, {}, done);
       }
       role = 'member';
     }
@@ -164,20 +199,37 @@ async function login(ctx: Ctx): Promise<Response> {
     await db.createSession({ id: sid, uid: user.id, email: user.email, role }, now, now + ttl * 1000);
     await db.audit(user.email, 'login', { role, uid: user.id, ip }, now);
     counted = false;
-    const token = await signSession(ctx.env.SESSION_SECRET, {
-      sid,
-      uid: user.id,
-      email: user.email,
-      role,
-      exp: Math.floor(now / 1000) + ttl,
-    });
-    return json({ user: { email: user.email, role } }, 200, { 'set-cookie': sessionCookie(token, ttl) });
+    const token = await signSession(env.SESSION_SECRET, { sid, uid: user.id, email: user.email, role, exp: Math.floor(now / 1000) + ttl });
+    const headers = new Headers({ 'set-cookie': sessionCookie(token, ttl) });
+    for (const c of done) headers.append('set-cookie', c);
+    return json({ user: { email: user.email, role } }, 200, headers);
   } catch (e) {
     if (e instanceof GatewayError) counted = false;
     throw e;
   } finally {
     if (!counted) await db.forgetAttempt(attempt.id);
   }
+}
+
+// Turnstile site key for the login page, from the gateway's public settings. Cached per isolate;
+// failures are cached briefly too so a down gateway is not hit on every page load.
+type SiteKeyCache = { at: number; ttl: number; value: string | null } | null;
+const SITE_KEY_TTL_MS = 5 * 60_000;
+const SITE_KEY_FAIL_TTL_MS = 30_000;
+
+async function loginConfig(ctx: Ctx): Promise<Response> {
+  const c = ctx.siteKey.current;
+  if (c && ctx.now() - c.at < c.ttl) return json({ turnstile_site_key: c.value });
+  let value: string | null = null;
+  let ttl = SITE_KEY_TTL_MS;
+  try {
+    value = await ctx.gw.turnstileSiteKey();
+  } catch (e) {
+    console.error('login-config: gateway failure', e instanceof Error ? e.message : e);
+    ttl = SITE_KEY_FAIL_TTL_MS;
+  }
+  ctx.siteKey.current = { at: ctx.now(), ttl, value };
+  return json({ turnstile_site_key: value });
 }
 
 async function logout(ctx: Ctx): Promise<Response> {
@@ -189,6 +241,7 @@ async function logout(ctx: Ctx): Promise<Response> {
 
 const router = new Router<Ctx>()
   .on('POST', '/api/login', login)
+  .on('GET', '/api/login-config', loginConfig)
   .on('POST', '/api/logout', logout)
   .on('GET', '/api/me', async (ctx) => {
     const { session: s } = await requireSession(ctx);
@@ -274,6 +327,7 @@ const router = new Router<Ctx>()
 
 export function createApp(deps: AppDeps = {}) {
   const cache = new AccountCache();
+  const siteKey: { current: SiteKeyCache } = { current: null };
   const now = deps.now ?? (() => Date.now());
   const fetchFn: FetchFn = deps.fetch ?? ((input, init) => fetch(input, init));
 
@@ -298,6 +352,7 @@ export function createApp(deps: AppDeps = {}) {
         gw: new GatewayClient(env.GATEWAY_BASE_URL, env.GATEWAY_ADMIN_KEY ?? '', fetchFn, deps.gatewayTimeoutMs),
         now,
         cache,
+        siteKey,
       };
       return await handler(ctx, params);
     } catch (e) {

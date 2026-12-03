@@ -61,7 +61,9 @@ export async function api(method, path, body, opts = {}) {
 }
 
 export const Api = {
-  login: (email, password, totp_code) => api('POST', '/api/login', totp_code ? { email, password, totp_code } : { email, password }, { auth401: false }),
+  loginConfig: () => api('GET', '/api/login-config', undefined, { auth401: false }),
+  /** body: { email, password, turnstile_token? } for the first step, or { totp_code, ... } for the 2FA step. */
+  login: (body) => api('POST', '/api/login', body, { auth401: false }),
   logout: () => api('POST', '/api/logout'),
   me: () => api('GET', '/api/me', undefined, { auth401: false }),
   accounts: () => api('GET', '/api/accounts'),

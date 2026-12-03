@@ -294,3 +294,9 @@ dialog::backdrop { background: rgba(15, 18, 22, .45); }
   table.data.stack td.td-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   table.data.stack td.td-title .bind-tag { margin-left: 2px; }
 }
+.captcha-widget { min-height: 65px; display: flex; justify-content: center; }
+.captcha-widget:empty { min-height: 0; }
+.captcha-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.captcha-msg.error { color: var(--danger); }
+/* the Turnstile widget is 300px wide: keep it inside the card down to 360px screens */
+@media (max-width: 380px) { .login-card { padding: 24px 12px; } }

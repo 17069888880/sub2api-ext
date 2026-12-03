@@ -73,6 +73,9 @@ export class FakeGateway {
   down = false;
   failAccounts = false;
   delayMs = 0;
+  turnstile: { siteKey: string; valid: Set<string> } | null = null;
+  otherCaptcha: string | null = null; // e.g. 'TENCENT_CAPTCHA_VERIFICATION_FAILED'
+  publicDown = false;
   calls: { method: string; path: string; headers: Headers; body: unknown }[] = [];
 
   fetch: FetchFn = async (input, init = {}) => {
@@ -87,15 +90,24 @@ export class FakeGateway {
     const err = (status: number, reason = '', message = 'error') => Response.json({ code: status, message, reason }, { status });
     const p = url.pathname;
 
+    if (p === '/api/v1/settings/public') {
+      if (this.publicDown) return err(503);
+      return ok({ registration_enabled: false, turnstile_enabled: !!this.turnstile, turnstile_site_key: this.turnstile?.siteKey ?? '' });
+    }
     if (p === '/api/v1/auth/login' && method === 'POST') {
+      if (this.otherCaptcha) return err(400, this.otherCaptcha);
+      if (this.turnstile) {
+        // Single-use, like real Turnstile tokens.
+        if (!this.turnstile.valid.delete(body.turnstile_token)) return err(400, 'TURNSTILE_VERIFICATION_FAILED', 'turnstile verification failed');
+      }
       const u = this.users.find((x) => x.email.toLowerCase() === String(body.email).toLowerCase());
       if (!u || u.password !== body.password) return err(401, 'INVALID_CREDENTIALS', 'invalid email or password');
       if (u.status && u.status !== 'active') return err(403, 'USER_NOT_ACTIVE', 'user is not active');
-      if (u.totp) return ok({ requires_2fa: true, temp_token: `tmp-${u.id}`, user_email_masked: 'x***' });
+      if (u.totp) return ok({ requires_2fa: true, temp_token: `tmp-SECRET-${u.id}`, user_email_masked: 'x***' });
       return ok({ access_token: `tok-${u.id}`, token_type: 'Bearer', user: { id: u.id } });
     }
     if (p === '/api/v1/auth/login/2fa' && method === 'POST') {
-      const u = this.users.find((x) => `tmp-${x.id}` === body.temp_token);
+      const u = this.users.find((x) => `tmp-SECRET-${x.id}` === body.temp_token);
       if (!u) return err(400, '', 'Invalid or expired 2FA session');
       if (u.totp !== body.totp_code) return err(400, 'TOTP_INVALID_CODE', 'invalid totp code');
       return ok({ access_token: `tok-${u.id}`, token_type: 'Bearer' });
