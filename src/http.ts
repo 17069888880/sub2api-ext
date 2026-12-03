@@ -1,0 +1,141 @@
+// Shared HTTP helpers: JSON responses, a plain-message error type, and a tiny router.
+
+// Messages are in the gateway web UI's Chinese, in its plain tone (frontend/src/i18n/locales/zh).
+export const MSG = {
+  badRequest: '请求格式无效',
+  notFound: '接口不存在',
+  methodNotAllowed: '不支持该操作',
+  notLoggedIn: '请先登录',
+  sessionExpired: '会话已过期，请重新登录。',
+  accessRevoked: '您的访问权限已被撤销，请联系管理员。',
+  adminOnly: '仅管理员可以执行此操作',
+  badOrigin: '请求来源无效，请刷新页面后重试',
+  credentialsRequired: '请输入邮箱和密码',
+  badCredentials: '邮箱或密码错误，请检查后重试。',
+  userDisabled: '账号已被禁用',
+  noAccess: '您没有访问此面板的权限，请联系管理员。',
+  needTotp: '请输入两步验证的6位验证码',
+  badTotpFormat: '请输入有效的6位验证码',
+  badTotp: '验证码错误，请重试',
+  tooManyAttempts: '登录尝试次数过多，请 15 分钟后再试。',
+  gatewayBusy: '网关繁忙，请稍后再试。',
+  captchaRequired: '网关已开启人机验证，暂时无法在此登录，请联系管理员。',
+  gatewayUnavailable: '暂时无法连接网关，请稍后重试。',
+  gatewayDataUnavailable: '暂时无法获取账号数据，请稍后重试。',
+  serverMisconfigured: '服务配置不完整，请联系管理员。',
+  serverError: '服务器错误，请稍后重试。',
+  invalidEmail: '请输入有效的邮箱地址',
+  noteTooLong: '备注不能超过 500 个字符',
+  enabledInvalid: '启用状态无效',
+  emailExists: '该邮箱已存在',
+  memberNotFound: '成员不存在',
+  accountIdsInvalid: '账号 ID 无效',
+  tooManyAccounts: '每个成员最多分配 1000 个账号',
+  bodyTooLarge: '提交的内容过大',
+} as const;
+
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly extra: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+};
+
+export function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
+  const h = new Headers(headers);
+  h.set('content-type', 'application/json; charset=utf-8');
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) h.set(k, v);
+  return new Response(JSON.stringify(body), { status, headers: h });
+}
+
+export function errorResponse(err: HttpError): Response {
+  return json({ error: err.message, ...err.extra }, err.status);
+}
+
+export const MAX_BODY_BYTES = 16 * 1024;
+
+// Reads at most MAX_BODY_BYTES even when content-length is missing or lies.
+async function readCapped(request: Request): Promise<string> {
+  const declared = Number(request.headers.get('content-length'));
+  if (declared > MAX_BODY_BYTES) throw new HttpError(413, MSG.bodyTooLarge);
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, MSG.bodyTooLarge);
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+export async function readJson(request: Request): Promise<Record<string, unknown>> {
+  const text = await readCapped(request);
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, MSG.badRequest);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, MSG.badRequest);
+  return body as Record<string, unknown>;
+}
+
+export type Handler<C> = (ctx: C, params: Record<string, string>) => Promise<Response> | Response;
+type Route<C> = { method: string; parts: string[]; handler: Handler<C> };
+
+export class Router<C> {
+  private routes: Route<C>[] = [];
+
+  on(method: string, path: string, handler: Handler<C>): this {
+    this.routes.push({ method, parts: path.split('/').filter(Boolean), handler });
+    return this;
+  }
+
+  // Returns the handler for a path, or an HttpError status explaining why none matched.
+  match(method: string, pathname: string): { handler: Handler<C>; params: Record<string, string> } {
+    const parts = pathname.split('/').filter(Boolean);
+    let pathMatched = false;
+    for (const r of this.routes) {
+      if (r.parts.length !== parts.length) continue;
+      const params: Record<string, string> = {};
+      const ok = r.parts.every((p, i) => {
+        if (p.startsWith(':')) {
+          try {
+            params[p.slice(1)] = decodeURIComponent(parts[i]);
+            return true;
+          } catch {
+            return false; // malformed percent-encoding: treat as no match (404)
+          }
+        }
+        return p === parts[i];
+      });
+      if (!ok) continue;
+      pathMatched = true;
+      if (r.method === method) return { handler: r.handler, params };
+    }
+    throw new HttpError(pathMatched ? 405 : 404, pathMatched ? MSG.methodNotAllowed : MSG.notFound);
+  }
+}

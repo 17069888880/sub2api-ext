@@ -1,0 +1,74 @@
+// Thin client for the /api/* contract (see CONTRACT.md).
+import { progressStart, progressEnd } from './dom.js';
+
+export class ApiError extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body || {};
+  }
+}
+
+let onUnauthorized = () => {};
+export function setUnauthorizedHandler(fn) { onUnauthorized = fn; }
+
+function fallbackMessage(status) {
+  if (status === 401) return '登录已过期，请重新登录。';
+  if (status === 403) return '你没有权限进行此操作。';
+  if (status === 404) return '要操作的内容不存在，可能已被删除。';
+  if (status === 409) return '内容已存在，请检查后重试。';
+  if (status === 429) return '操作太频繁，请稍后再试。';
+  if (status >= 500) return '服务暂时不可用，请稍后重试。';
+  return '操作失败，请重试。';
+}
+
+/**
+ * Call an API endpoint. Throws ApiError with a plain-language message.
+ * opts.auth401 = false: do not treat 401 as "session expired" (used by login and the initial /api/me).
+ */
+export async function api(method, path, body, opts = {}) {
+  progressStart();
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    progressEnd();
+    throw new ApiError('网络连接失败，请检查网络后重试。', 0);
+  }
+  let data = null;
+  try {
+    const text = await res.text();
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  } finally {
+    progressEnd();
+  }
+  if (!res.ok) {
+    const msg = data && typeof data.error === 'string' && data.error.trim() ? data.error.trim() : fallbackMessage(res.status);
+    const err = new ApiError(msg, res.status, data);
+    if (res.status === 401 && opts.auth401 !== false) onUnauthorized(err);
+    throw err;
+  }
+  if (data === null || typeof data !== 'object') throw new ApiError('服务返回了无法识别的内容，请稍后重试。', res.status);
+  return data;
+}
+
+export const Api = {
+  login: (email, password, totp_code) => api('POST', '/api/login', totp_code ? { email, password, totp_code } : { email, password }, { auth401: false }),
+  logout: () => api('POST', '/api/logout'),
+  me: () => api('GET', '/api/me', undefined, { auth401: false }),
+  accounts: () => api('GET', '/api/accounts'),
+  members: () => api('GET', '/api/admin/members'),
+  createMember: (email, note) => api('POST', '/api/admin/members', { email, note }),
+  updateMember: (id, patch) => api('PUT', `/api/admin/members/${encodeURIComponent(id)}`, patch),
+  deleteMember: (id) => api('DELETE', `/api/admin/members/${encodeURIComponent(id)}`),
+  assignAccounts: (id, account_ids) => api('PUT', `/api/admin/members/${encodeURIComponent(id)}/accounts`, { account_ids }),
+  adminAccounts: () => api('GET', '/api/admin/accounts'),
+};

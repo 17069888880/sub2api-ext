@@ -1,0 +1,323 @@
+// Request pipeline and API routes.
+
+import { AccountCache, toAdminRow, toMemberRow } from './accounts.ts';
+import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
+import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
+import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
+import {
+  COOKIE_NAME,
+  clearCookie,
+  newSessionId,
+  readCookie,
+  sessionCookie,
+  sessionTtlSeconds,
+  signSession,
+  verifySession,
+  type Session,
+} from './session.ts';
+
+export interface Env {
+  DB: D1Database;
+  ASSETS?: Fetcher;
+  GATEWAY_BASE_URL: string;
+  APP_ORIGIN: string;
+  GATEWAY_ADMIN_KEY: string;
+  SESSION_SECRET: string;
+}
+
+export type AppDeps = { fetch?: FetchFn; now?: () => number; gatewayTimeoutMs?: number };
+
+type Ctx = {
+  request: Request;
+  env: Env;
+  db: Db;
+  gw: GatewayClient;
+  now: () => number;
+  cache: AccountCache;
+};
+
+const isLocalOrigin = (o: string) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o);
+
+// requestOrigin: the origin the request itself was addressed to. A matching Origin is same-origin
+// by definition; it also covers `wrangler dev`, which rewrites both the URL and a localhost Origin
+// to the configured route host.
+export function originAllowed(origin: string | null, appOrigin: string, requestOrigin?: string): boolean {
+  if (!origin) return true; // non-browser callers; they still need a valid cookie for anything but login
+  if (origin === appOrigin.replace(/\/+$/, '') || origin === requestOrigin) return true;
+  return isLocalOrigin(appOrigin.replace(/\/+$/, '')) && isLocalOrigin(origin);
+}
+
+// Rate-limit key for a client address. One IPv6 user typically controls a whole /64, so
+// keying on the full address would give them 2^64 fresh budgets.
+export function clientKey(ip: string): string {
+  const addr = ip.trim().toLowerCase().split('%')[0];
+  if (!addr.includes(':')) return addr || 'unknown';
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(addr);
+  if (mapped) return mapped[1];
+  const halves = addr.split('::');
+  if (halves.length > 2) return addr;
+  const groups = (s: string) => (s ? s.split(':').flatMap((g) => (g.includes('.') ? ['0', '0'] : [g])) : []);
+  const head = groups(halves[0]);
+  const tail = halves.length === 2 ? groups(halves[1]) : [];
+  const fill = halves.length === 2 ? Array(Math.max(0, 8 - head.length - tail.length)).fill('0') : [];
+  const full = [...head, ...fill, ...tail];
+  return full.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(':') + '::/64';
+}
+
+type Authed = { session: Session; member: MemberRecord | null };
+
+async function requireSession(ctx: Ctx): Promise<Authed> {
+  const token = readCookie(ctx.request, COOKIE_NAME);
+  if (!token) throw new HttpError(401, MSG.notLoggedIn);
+  const s = await verifySession(ctx.env.SESSION_SECRET, token, ctx.now());
+  if (!s) throw new HttpError(401, MSG.sessionExpired);
+  // The server-side row lets logout and member revocation end a session before its cookie expires.
+  const rec = await ctx.db.session(s.sid);
+  if (!rec || rec.revoked || rec.expires_at <= ctx.now() || rec.uid !== s.uid || rec.role !== s.role) {
+    throw new HttpError(401, MSG.sessionExpired);
+  }
+  if (s.role === 'admin') return { session: s, member: null };
+  // Re-read on every request so disabling, deleting or re-binding a member takes effect at once.
+  const m = await ctx.db.memberByEmail(s.email);
+  if (!m || m.enabled !== 1 || m.gateway_user_id !== s.uid) throw new HttpError(401, MSG.accessRevoked);
+  return { session: s, member: m };
+}
+
+async function requireAdmin(ctx: Ctx): Promise<Session> {
+  const { session } = await requireSession(ctx);
+  if (session.role !== 'admin') throw new HttpError(403, MSG.adminOnly);
+  return session;
+}
+
+function parseId(raw: string): number {
+  const id = Number(raw);
+  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(id)) throw new HttpError(404, MSG.memberNotFound);
+  return id;
+}
+
+function parseNote(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string') throw new HttpError(400, MSG.badRequest);
+  const note = v.trim();
+  if (note.length > 500) throw new HttpError(400, MSG.noteTooLong);
+  return note;
+}
+
+async function login(ctx: Ctx): Promise<Response> {
+  const { db, gw, request } = ctx;
+  const body = await readJson(request);
+  const email = typeof body.email === 'string' ? body.email.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const totp = typeof body.totp_code === 'string' ? body.totp_code.trim() : '';
+  if (!email || !password || email.length > 254 || password.length > 1024) {
+    throw new HttpError(400, MSG.credentialsRequired);
+  }
+  if (totp && !/^\d{6}$/.test(totp)) throw new HttpError(428, MSG.badTotpFormat, { need_totp: true });
+
+  // The attempt is recorded before the gateway call and stays counted unless it ends in a
+  // genuine success or a gateway outage. Every other answer (wrong password, wrong code,
+  // a 2FA prompt, disabled user, no access) counts, so none of them can be probed for free.
+  const ip = clientKey(request.headers.get('cf-connecting-ip') || 'unknown');
+  const attempt = await db.beginAttempt(ip, email.toLowerCase(), ctx.now());
+  let counted = true;
+  try {
+    if (attempt.byIp > MAX_ATTEMPTS_PER_IP || attempt.byEmail > MAX_ATTEMPTS_PER_EMAIL) {
+      counted = false; // a blocked attempt must not extend the lockout
+      throw new HttpError(429, MSG.tooManyAttempts);
+    }
+
+    const result = await gw.login(email, password, totp || undefined);
+    if (result.kind === 'need_totp') throw new HttpError(428, MSG.needTotp, { need_totp: true });
+    if (result.kind === 'error') {
+      const { status, reason, step } = result;
+      if (status === 429) {
+        counted = false; // the gateway's limiter answered before checking anything
+        throw new HttpError(429, MSG.gatewayBusy);
+      }
+      if (/TURNSTILE|CAPTCHA/i.test(reason)) throw new GatewayError(`captcha: ${reason}`);
+      if (step === '2fa') throw new HttpError(428, MSG.badTotp, { need_totp: true });
+      if (reason === 'USER_NOT_ACTIVE') throw new HttpError(403, MSG.userDisabled);
+      if (status === 403) throw new HttpError(403, MSG.noAccess);
+      throw new HttpError(401, MSG.badCredentials);
+    }
+
+    const user = await gw.me(result.accessToken);
+    if (user.status && user.status !== 'active') throw new HttpError(403, MSG.userDisabled);
+    const now = ctx.now();
+    let role: Session['role'];
+    if (user.role === 'admin') {
+      role = 'admin';
+    } else {
+      const m = await db.memberByEmail(user.email);
+      if (!m || m.enabled !== 1) throw new HttpError(403, MSG.noAccess);
+      // The member row is bound to the first gateway user that logs in with its email; a
+      // different gateway user (e.g. the email was re-registered) is refused until an admin resets it.
+      if (!(await db.bindAndRecordLogin(m.id, user.id, now))) {
+        await db.audit(user.email, 'login.denied', { reason: 'binding_mismatch', member_id: m.id, uid: user.id, ip }, now);
+        throw new HttpError(403, MSG.noAccess);
+      }
+      role = 'member';
+    }
+
+    const ttl = sessionTtlSeconds(role);
+    const sid = newSessionId();
+    await db.createSession({ id: sid, uid: user.id, email: user.email, role }, now, now + ttl * 1000);
+    await db.audit(user.email, 'login', { role, uid: user.id, ip }, now);
+    counted = false;
+    const token = await signSession(ctx.env.SESSION_SECRET, {
+      sid,
+      uid: user.id,
+      email: user.email,
+      role,
+      exp: Math.floor(now / 1000) + ttl,
+    });
+    return json({ user: { email: user.email, role } }, 200, { 'set-cookie': sessionCookie(token, ttl) });
+  } catch (e) {
+    if (e instanceof GatewayError) counted = false;
+    throw e;
+  } finally {
+    if (!counted) await db.forgetAttempt(attempt.id);
+  }
+}
+
+async function logout(ctx: Ctx): Promise<Response> {
+  const token = readCookie(ctx.request, COOKIE_NAME);
+  const s = token ? await verifySession(ctx.env.SESSION_SECRET, token, ctx.now()) : null;
+  if (s) await ctx.db.revokeSession(s.sid);
+  return json({ ok: true }, 200, { 'set-cookie': clearCookie() });
+}
+
+const router = new Router<Ctx>()
+  .on('POST', '/api/login', login)
+  .on('POST', '/api/logout', logout)
+  .on('GET', '/api/me', async (ctx) => {
+    const { session: s } = await requireSession(ctx);
+    return json({ user: { email: s.email, role: s.role } });
+  })
+  .on('GET', '/api/accounts', async (ctx) => {
+    const { member } = await requireSession(ctx);
+    const allowed = member ? new Set(await ctx.db.accountIds(member.id)) : null;
+    // A member with nothing assigned needs no gateway data at all.
+    if (allowed && allowed.size === 0) return json({ accounts: [], updated_at: new Date(ctx.now()).toISOString() });
+    const snap = await ctx.cache.get(ctx.gw, ctx.now);
+    const rows = allowed ? snap.accounts.filter((a) => allowed.has(a.id)) : snap.accounts;
+    return json({ accounts: rows.map(toMemberRow), updated_at: snap.updated_at });
+  })
+  .on('GET', '/api/admin/accounts', async (ctx) => {
+    await requireAdmin(ctx);
+    const snap = await ctx.cache.get(ctx.gw, ctx.now);
+    return json({ accounts: snap.accounts.map(toAdminRow) });
+  })
+  .on('GET', '/api/admin/members', async (ctx) => {
+    await requireAdmin(ctx);
+    return json({ members: await ctx.db.listMembers() });
+  })
+  .on('POST', '/api/admin/members', async (ctx) => {
+    const admin = await requireAdmin(ctx);
+    const body = await readJson(ctx.request);
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254) throw new HttpError(400, MSG.invalidEmail);
+    const note = parseNote(body.note) ?? '';
+    if (await ctx.db.memberByEmail(email)) throw new HttpError(409, MSG.emailExists);
+    let member;
+    try {
+      member = await ctx.db.createMember(email, note, ctx.now());
+    } catch (e) {
+      // Lost a race with a concurrent create of the same email.
+      if (String(e).includes('UNIQUE')) throw new HttpError(409, MSG.emailExists);
+      throw e;
+    }
+    await ctx.db.audit(admin.email, 'member.create', { id: member.id, email, note }, ctx.now());
+    return json({ member });
+  })
+  .on('PUT', '/api/admin/members/:id', async (ctx, p) => {
+    const admin = await requireAdmin(ctx);
+    const id = parseId(p.id);
+    const body = await readJson(ctx.request);
+    const note = parseNote(body.note);
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new HttpError(400, MSG.enabledInvalid);
+    if (body.reset_binding !== undefined && typeof body.reset_binding !== 'boolean') throw new HttpError(400, MSG.badRequest);
+    const enabled = body.enabled as boolean | undefined;
+    const resetBinding = body.reset_binding === true;
+    const m = await ctx.db.memberById(id);
+    if (!m) throw new HttpError(404, MSG.memberNotFound);
+    await ctx.db.updateMember(id, { note, enabled, resetBinding }, ctx.now());
+    if (enabled === false || resetBinding) await ctx.db.revokeMemberSessions(m.email);
+    await ctx.db.audit(admin.email, 'member.update', { id, note, enabled, reset_binding: resetBinding || undefined }, ctx.now());
+    return json({ member: await ctx.db.member(id) });
+  })
+  .on('DELETE', '/api/admin/members/:id', async (ctx, p) => {
+    const admin = await requireAdmin(ctx);
+    const id = parseId(p.id);
+    const m = await ctx.db.memberById(id);
+    if (!m) throw new HttpError(404, MSG.memberNotFound);
+    await ctx.db.deleteMember(id);
+    await ctx.db.revokeMemberSessions(m.email);
+    await ctx.db.audit(admin.email, 'member.delete', { id, email: m.email }, ctx.now());
+    return json({ ok: true });
+  })
+  .on('PUT', '/api/admin/members/:id/accounts', async (ctx, p) => {
+    const admin = await requireAdmin(ctx);
+    const id = parseId(p.id);
+    const body = await readJson(ctx.request);
+    const raw = body.account_ids;
+    if (!Array.isArray(raw) || !raw.every((x) => Number.isSafeInteger(x) && (x as number) > 0)) {
+      throw new HttpError(400, MSG.accountIdsInvalid);
+    }
+    const ids = [...new Set(raw as number[])].sort((a, b) => a - b);
+    if (ids.length > MAX_ASSIGNED_ACCOUNTS) throw new HttpError(400, MSG.tooManyAccounts);
+    if (!(await ctx.db.memberById(id))) throw new HttpError(404, MSG.memberNotFound);
+    await ctx.db.replaceAccounts(id, ids, ctx.now());
+    await ctx.db.audit(admin.email, 'accounts.assign', { id, account_ids: ids }, ctx.now());
+    return json({ member: await ctx.db.member(id) });
+  });
+
+export function createApp(deps: AppDeps = {}) {
+  const cache = new AccountCache();
+  const now = deps.now ?? (() => Date.now());
+  const fetchFn: FetchFn = deps.fetch ?? ((input, init) => fetch(input, init));
+
+  return async function handle(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/')) {
+      return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
+    }
+    try {
+      if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32 || !env.GATEWAY_BASE_URL || !env.APP_ORIGIN) {
+        console.error('missing or weak configuration: SESSION_SECRET / GATEWAY_BASE_URL / APP_ORIGIN');
+        throw new HttpError(500, MSG.serverMisconfigured);
+      }
+      if (request.method !== 'GET' && request.method !== 'HEAD' && !originAllowed(request.headers.get('origin'), env.APP_ORIGIN, url.origin)) {
+        throw new HttpError(403, MSG.badOrigin);
+      }
+      const { handler, params } = router.match(request.method === 'HEAD' ? 'GET' : request.method, url.pathname);
+      const ctx: Ctx = {
+        request,
+        env,
+        db: new Db(env.DB),
+        gw: new GatewayClient(env.GATEWAY_BASE_URL, env.GATEWAY_ADMIN_KEY ?? '', fetchFn, deps.gatewayTimeoutMs),
+        now,
+        cache,
+      };
+      return await handler(ctx, params);
+    } catch (e) {
+      if (e instanceof HttpError) {
+        const res = errorResponse(e);
+        // Any 401 means the cookie is useless; drop it so the browser stops sending it.
+        if (e.status === 401) res.headers.append('set-cookie', clearCookie());
+        return res;
+      }
+      if (e instanceof GatewayError) {
+        console.error('gateway failure', e.detail);
+        const msg = e.detail.startsWith('captcha')
+          ? MSG.captchaRequired
+          : url.pathname === '/api/login'
+            ? MSG.gatewayUnavailable
+            : MSG.gatewayDataUnavailable;
+        return errorResponse(new HttpError(502, msg));
+      }
+      console.error('unhandled error', e);
+      return errorResponse(new HttpError(500, MSG.serverError));
+    }
+  };
+}

@@ -1,0 +1,19 @@
+{
+  "name": "sub2api-ext",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8795",
+    "check": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "db:local": "wrangler d1 migrations apply sub2api-ext --local"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "@types/node": "latest",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "wrangler": "4.170.0"
+  }
+}
