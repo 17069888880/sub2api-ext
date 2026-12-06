@@ -12,6 +12,11 @@ export const GW_LINK = '/api/v1/admin/accounts/generate-auth-url';
 export const GW_EXCHANGE = '/api/v1/admin/accounts/exchange-code';
 export const GW_ACCOUNTS = '/api/v1/admin/accounts'; // the create call (POST), and the pathname of the list (GET)
 export const GW_TEMPLATE = '/api/v1/admin/accounts/10';
+export const GW_PROXIES = '/api/v1/admin/proxies'; // creating a proxy (POST)
+export const GW_PROXY_LIST = '/api/v1/admin/proxies/all';
+export const MSG_PROXY_REQUIRED = '请填写代理，或选择不使用代理。（如果页面没有代理选项，请刷新页面）';
+export const MSG_PROXY_FORMAT = '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。';
+export const MSG_PROXY_INTERNAL = '代理地址不能是本机或内网地址。';
 export const GW_DUP_LIST = '/api/v1/admin/accounts?platform=anthropic&page=1&page_size=100';
 
 export const MSG_REGENERATE = '授权链接已失效，请重新生成授权链接。';
@@ -127,7 +132,9 @@ export function world(opts: Parameters<typeof setup>[0] = {}) {
       return { id, cookie: (await t.login(email, password)).cookie };
     },
     admin: async () => (await t.login('boss@example.com', 'pw-admin')).cookie,
-    start: (cookie: string | undefined, body: unknown = {}) => t.call('POST', START, { cookie, body }),
+    // Every start has to say which proxy the account gets. Tests that are not about the proxy say
+    // "none" through this default; `proxy: undefined` leaves the key out (see oauth-proxy.test.ts).
+    start: (cookie: string | undefined, body: Record<string, unknown> = {}) => t.call('POST', START, { cookie, body: { proxy: null, ...body } }),
     finish: (cookie: string | undefined, body: unknown) => t.call('POST', FINISH, { cookie, body }),
     flow: (id: string) => rows('SELECT * FROM oauth_flows WHERE id = ?', id)[0],
     audits: (action: string) => rows('SELECT actor_email, detail FROM audit_log WHERE action = ? ORDER BY id', action).map((r) => ({ actor: r.actor_email, ...JSON.parse(r.detail) })),

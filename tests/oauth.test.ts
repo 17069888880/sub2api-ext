@@ -117,15 +117,17 @@ test('an allowed member adds an account: settings come from the template and the
   const before = await t.call('GET', '/api/accounts', { cookie: m.cookie });
   assert.deepEqual(before.body.accounts.map((a: any) => [a.id, a.origin]), [[13, 'assigned']]);
 
-  const s = await t.start(m.cookie, { template_account_id: 13 }); // a member cannot choose: the body is ignored
+  // A member cannot choose the template (that part of the body is ignored), but names the proxy.
+  const s = await t.start(m.cookie, { template_account_id: 13, proxy: 'socks5://px-user:px-pw-SECRET@Proxy.Example.net:1080' });
   assert.equal(s.status, 200);
   assert.deepEqual(Object.keys(s.body).sort(), ['auth_url', 'expires_at', 'flow_id']);
   assert.equal(s.body.auth_url, 'https://claude.ai/oauth/authorize?code=true&client_id=test&state=state-1');
-  assert.deepEqual(t.gwCalls('POST', GW_LINK).map((c) => c.body), [{ proxy_id: 7 }]);
+  // The gateway did not have that proxy and gave the new one the id 500. The template's own (7) plays no part.
+  assert.deepEqual(t.gwCalls('POST', GW_LINK).map((c) => c.body), [{ proxy_id: 500 }]);
   const pending = t.flow(s.body.flow_id);
   assert.deepEqual(
     { uid: pending.uid, email: pending.email, member_id: pending.member_id, session: pending.gateway_session_id, template: pending.template_account_id, proxy: pending.proxy_id, state: pending.state },
-    { uid: 2, email: 'member@example.com', member_id: m.id, session: 'gw-session-SECRET-1', template: 10, proxy: 7, state: 'pending' },
+    { uid: 2, email: 'member@example.com', member_id: m.id, session: 'gw-session-SECRET-1', template: 10, proxy: 500, state: 'pending' },
   );
   assert.equal(pending.expires_at, pending.created_at + FLOW_TTL);
   assert.equal(s.body.expires_at, pending.expires_at);
@@ -135,7 +137,7 @@ test('an allowed member adds an account: settings come from the template and the
   assert.deepEqual(f.body, { account: { id: 1000, name: 'Ne' + '*'.repeat(NEW_EMAIL.length - 2), email: 'Ne***@claude.test' } });
 
   // The three gateway steps, through the same proxy.
-  assert.deepEqual(t.gwCalls('POST', GW_EXCHANGE).map((c) => c.body), [{ session_id: 'gw-session-SECRET-1', code: CODE, proxy_id: 7 }]);
+  assert.deepEqual(t.gwCalls('POST', GW_EXCHANGE).map((c) => c.body), [{ session_id: 'gw-session-SECRET-1', code: CODE, proxy_id: 500 }]);
   const creates = t.gwCalls('POST', GW_ACCOUNTS);
   assert.equal(creates.length, 1);
   assert.match(creates[0].headers.get('idempotency-key')!, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -151,12 +153,13 @@ test('an allowed member adds an account: settings come from the template and the
     priority: 20,
     rate_multiplier: 1.5,
     load_factor: 4,
-    proxy_id: 7,
+    proxy_id: 500,
   });
+  assert.ok(t.gw.calls.every((c) => (c.body as { proxy_id?: number } | undefined)?.proxy_id !== 7), 'the proxy of the template is never sent');
 
   // Each key is used for its own calls only.
   for (const c of t.gw.calls.filter((c) => c.path.startsWith('/api/v1/admin/'))) {
-    const oauthCall = c.method === 'POST' ? c.path !== '/api/v1/admin/accounts/usage/batch' : /accounts\/\d+$|platform=anthropic/.test(c.path);
+    const oauthCall = c.method === 'POST' ? c.path !== '/api/v1/admin/accounts/usage/batch' : /accounts\/\d+$|platform=anthropic|proxies\/all$/.test(c.path);
     assert.equal(c.headers.get('x-api-key'), oauthCall ? OAUTH_KEY : READ_KEY, `${c.method} ${c.path}`);
   }
   assert.deepEqual(t.gwCalls('GET', GW_DUP_LIST).length, 1);
@@ -169,7 +172,9 @@ test('an allowed member adds an account: settings come from the template and the
   ]);
   const done = t.flow(s.body.flow_id);
   assert.deepEqual([done.state, done.account_id], ['done', 1000]);
-  assert.deepEqual(t.audits('oauth.start'), [{ actor: 'member@example.com', flow_id: s.body.flow_id, member_id: m.id, template_account_id: 10 }]);
+  assert.deepEqual(t.audits('oauth.start'), [
+    { actor: 'member@example.com', flow_id: s.body.flow_id, member_id: m.id, template_account_id: 10, proxy: 'socks5://proxy.example.net:1080', proxy_id: 500 },
+  ]);
   assert.deepEqual(t.audits('oauth.finish'), [{ actor: 'member@example.com', flow_id: s.body.flow_id, member_id: m.id, account_id: 1000 }]);
   assert.deepEqual(t.audits('oauth.failed'), []);
 
@@ -744,7 +749,11 @@ test('tokens, the code and the gateway session id never reach the browser, the a
     const post = (path: string, cookie: string, body: unknown) => call('POST', path, { cookie, body });
     const m = await t.member('member@example.com', 'pw-member', 10, [13]);
     const admin = await t.admin();
-    const begin = async (cookie = m.cookie) => (await post(START, cookie, { template_account_id: 10 })).body.flow_id as string;
+    // Every account gets a proxy with a password. The gateway also has proxies of others, whose
+    // passwords the Worker reads when it looks for an identical one.
+    const PROXY = 'socks5://scan-user:proxy-pw-SECRET@proxy.example.net:1080';
+    t.gw.proxies = [{ id: 41, name: 'someone else', protocol: 'http', host: 'elsewhere.example.net', port: 3128, username: 'other-user', password: 'other-proxy-pw-SECRET', status: 'active' }];
+    const begin = async (cookie = m.cookie) => (await post(START, cookie, { template_account_id: 10, proxy: PROXY })).body.flow_id as string;
     t.gw.oauthCodes['code-SECRET-2'] = tokens('uuid-2', 'two@claude.test', 2);
     t.gw.oauthCodes['code-SECRET-3'] = tokens('uuid-3', 'three@claude.test', 3);
     t.gw.oauthCodes['code-SECRET-4'] = tokens('uuid-4', 'four@claude.test', 4);
@@ -777,10 +786,25 @@ test('tokens, the code and the gateway session id never reach the browser, the a
       assert.equal((await post(FINISH, m.cookie, { flow_id, code: 'code-SECRET-3' })).status, 502);
       t.gw[mode] = null;
     }
+    // Starts that fail over the proxy: no choice, a bad format, an internal address, a proxy the
+    // gateway refuses or fails on (its message quotes the password), a proxy list it cannot give.
+    const other = (password: string, host = 'proxy2.example.net') => ({ template_account_id: 10, proxy: `http://scan-user:${password}@${host}:8080` });
+    assert.equal((await post(START, m.cookie, { template_account_id: 10 })).status, 400);
+    assert.equal((await post(START, m.cookie, { proxy: 'ftp://scan-user:format-pw-SECRET@proxy.example.net:21' })).status, 400);
+    assert.equal((await post(START, m.cookie, other('internal-pw-SECRET', '10.0.0.5'))).status, 400);
+    t.gw.proxyCreateStatus = 422;
+    assert.equal((await post(START, admin, other('refused-pw-SECRET'))).status, 400);
+    t.gw.proxyCreateStatus = 500;
+    assert.equal((await post(START, admin, other('failed-pw-SECRET'))).status, 502);
+    t.gw.proxyCreateStatus = null;
+    t.gw.failPath = '/api/v1/admin/proxies/all';
+    assert.equal((await post(START, admin, other('unlisted-pw-SECRET'))).status, 502);
+    t.gw.failPath = null;
+
     const orphan = await begin();
     t.gw.accounts.shift();
     assert.equal((await post(FINISH, m.cookie, { flow_id: orphan, code: 'code-SECRET-3' })).status, 409);
-    assert.equal((await post(START, m.cookie, {})).status, 409);
+    assert.equal((await post(START, m.cookie, { proxy: PROXY })).status, 409);
 
     // Everything the pages read afterwards.
     for (const cookie of [m.cookie, admin]) {
@@ -794,10 +818,18 @@ test('tokens, the code and the gateway session id never reach the browser, the a
     const tables = JSON.stringify([t.rows('SELECT * FROM members'), t.rows('SELECT * FROM member_accounts'), t.rows('SELECT * FROM sessions')]);
     const flows = t.rows('SELECT * FROM oauth_flows');
     const everything = { responses: seen.join('\n'), audit, tables, log: logged.join('\n'), flows: JSON.stringify(flows.map(({ gateway_session_id, ...rest }) => rest)) };
-    const secrets = ['at-SECRET', 'rt-SECRET', 'code-SECRET', 'state-SECRET', 'wrong-code', 'gw-session', 'SECRET', OAUTH_KEY, READ_KEY, 'access_token', 'refresh_token', 'session_id'];
+    const secrets = [
+      ...['at-SECRET', 'rt-SECRET', 'code-SECRET', 'state-SECRET', 'wrong-code', 'gw-session', 'SECRET', OAUTH_KEY, READ_KEY, 'access_token', 'refresh_token', 'session_id'],
+      // The proxy: its password (every one above ends in SECRET), its user name, and anything of the other proxies.
+      ...['proxy-pw', 'scan-user', 'other-user', 'elsewhere.example.net', 'password'],
+    ];
     for (const [where, text] of Object.entries(everything)) {
       for (const secret of secrets) assert.ok(!text.includes(secret), `${secret} found in ${where}`);
     }
+    // What is kept of a proxy: its id on the flow, and where it is (without credentials) in the audit log.
+    assert.ok(flows.some((f) => f.proxy_id === 500), 'the proxy id is on the flow');
+    assert.deepEqual([t.audits('oauth.start')[0].proxy, t.audits('oauth.start')[0].proxy_id], ['socks5://proxy.example.net:1080', 500]);
+    assert.ok(t.gw.proxies.some((p) => p.password === 'proxy-pw-SECRET'), 'the gateway did receive the password');
     // Which Claude account a flow was for (oauth_flows.identity) stays in D1 as well.
     for (const where of ['responses', 'audit', 'log'] as const) {
       for (const id of ['uuid-new', 'uuid-2', 'uuid-3', 'uuid-4', 'uuid:', 'email:']) assert.ok(!everything[where].includes(id), `${id} found in ${where}`);

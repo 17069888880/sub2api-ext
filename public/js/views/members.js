@@ -4,7 +4,7 @@ import { templateCandidates, templateLabel } from '../format.js';
 import { openAssignDialog } from './assign.js';
 
 const COLS = ['邮箱', '备注', '启用', '最后登录', '已分配账号', '允许添加账号', '参照账号', '操作'];
-const TEMPLATE_TIP = '新账号的分组、代理、并发等设置会照抄这个账号';
+const TEMPLATE_TIP = '新账号的分组、并发等设置会照抄这个账号；代理不照抄，由添加账号的人自己填写';
 
 export function renderMembers(container, ctx) {
   let alive = true;
@@ -19,7 +19,7 @@ export function renderMembers(container, ctx) {
   const countEl = h('span', { class: 'page-meta' });
   const templateError = h('p', { class: 'hint error', role: 'status', hidden: true });
   const listNotes = h('div', { class: 'list-notes', hidden: true },
-    h('p', { class: 'hint', text: '打开「允许添加账号」后，成员可以自己授权添加 Claude 账号，添加的账号会直接出现在他的账号列表里。新账号的分组、代理、并发等设置会照抄给他选的「参照账号」。' }),
+    h('p', { class: 'hint', text: '打开「允许添加账号」后，成员可以自己授权添加 Claude 账号，添加的账号会直接出现在他的账号列表里。新账号的分组、并发等设置会照抄给他选的「参照账号」；代理不照抄，由添加账号的人在添加时自己填写。' }),
     // An admin's own flag is false only when the server has no key for this feature.
     ctx.user.can_add_accounts === false && h('p', { class: 'hint', text: '「添加账号」功能还没有开通：服务器没有配置 GATEWAY_OAUTH_KEY。开通前无法打开开关或更换参照账号。' }),
     templateError,

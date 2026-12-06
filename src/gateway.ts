@@ -48,6 +48,9 @@ export type OauthTokens = Record<string, unknown>;
 export type GatewayRefusal = { ok: false; status: number; reason: string };
 export const MIXED_CHANNEL_WARNING = 'MIXED_CHANNEL_WARNING';
 
+// A proxy as GET /api/v1/admin/proxies/all lists it. `password` is a secret.
+export type GatewayProxy = { id: number; protocol?: unknown; host?: unknown; port?: unknown; username?: unknown; password?: unknown };
+
 export type GatewayWindow = { utilization?: number; utilization_unknown?: boolean; resets_at?: string | null } | null;
 export type GatewayUsage = Record<string, GatewayWindow | unknown>;
 
@@ -289,6 +292,26 @@ export class GatewayClient {
     const d = body.data;
     if (status !== 200 || body.code !== 0 || !d || !Number.isSafeInteger(d.id) || (d.id as number) <= 0) return refusal(status, body);
     return { ok: true, id: d.id as number, name: typeof d.name === 'string' ? d.name : null };
+  }
+
+  // Every proxy the gateway has, passwords included. They are compared with the one a new
+  // account is to use (so the same proxy is not stored twice) and go nowhere else.
+  async listProxies(): Promise<GatewayProxy[]> {
+    const path = '/api/v1/admin/proxies/all';
+    const data = await this.admin<unknown>(path);
+    if (!Array.isArray(data)) throw new GatewayError(`${path}: not a list`);
+    return data.filter((p): p is GatewayProxy => !!p && typeof p === 'object' && Number.isSafeInteger(p.id) && p.id > 0);
+  }
+
+  // Like createAccount, this needs an Idempotency-Key. The body holds the proxy's password.
+  async createProxy(
+    proxy: { name: string; protocol: string; host: string; port: number; username: string; password: string },
+    idempotencyKey: string,
+  ): Promise<{ ok: true; id: number } | GatewayRefusal> {
+    const { status, body } = await this.post<{ id?: unknown }>('/api/v1/admin/proxies', proxy, { 'idempotency-key': idempotencyKey });
+    const d = body.data;
+    if (status !== 200 || body.code !== 0 || !d || !Number.isSafeInteger(d.id) || (d.id as number) <= 0) return refusal(status, body);
+    return { ok: true, id: d.id as number };
   }
 }
 

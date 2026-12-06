@@ -72,7 +72,7 @@ CREATE TABLE oauth_flows (
   member_id INTEGER,                   -- NULL when an admin started it
   gateway_session_id TEXT NOT NULL,    -- never leaves the Worker; '' while the link is still being made (a reserved slot)
   template_account_id INTEGER NOT NULL,
-  proxy_id INTEGER,                    -- the template's proxy when the link was made
+  proxy_id INTEGER,                    -- the gateway's id of the proxy named at start; NULL for no proxy (the comment in the migration predates this)
   state TEXT NOT NULL DEFAULT 'pending',   -- pending | exchanging | done | failed
   account_id INTEGER,                  -- set when done; on a failed flow: its account was taken over by a later flow
   created_at INTEGER NOT NULL,
@@ -175,7 +175,7 @@ Settings of the new account come from a **template account**: an existing gatewa
 account would never be scheduled, or the gateway would put it in its default group). An admin names it in
 each `start`; for a member it is `members.add_template_account_id`. Copied from the template:
 
-- top level: `concurrency`, `priority`, `rate_multiplier`, `group_ids`, `load_factor` (only when present), `proxy_id`
+- top level: `concurrency`, `priority`, `rate_multiplier`, `group_ids`, `load_factor` (only when present)
 - from `extra`, only these keys when present: `base_rpm`, `rpm_strategy`, `rpm_sticky_buffer`,
   `user_msg_queue_mode`, `enable_tls_fingerprint`, `tls_fingerprint_profile_id`, `session_id_masking_enabled`,
   `window_cost_limit`, `window_cost_sticky_reserve`, `max_sessions`, `session_idle_timeout_minutes`,
@@ -183,23 +183,50 @@ each `start`; for a member it is `members.add_template_account_id`. Copied from 
 - from `credentials`, only these keys when present: `model_mapping`, `intercept_warmup_requests`,
   `temp_unschedulable_enabled`, `temp_unschedulable_rules`
 
-The template's `proxy_id` is read when the link is made, stored with the flow and sent in all three gateway
-calls of that flow (omitted from all three when the template has none). Everything else is read from the
-template again when the account is created.
+These are read from the template when the account is created.
+
+**The proxy is not copied.** Accounts sharing a proxy is what the owner wants to avoid, so the template's
+`proxy_id` is never used. Whoever adds the account, admin or member, names the proxy in `start`, or says
+explicitly that there is none:
+
+- `proxy` in the body of `start` is a string `protocol://[username[:password]@]host:port` or `null` (no proxy).
+  The key must be there, so a page from before this choice existed cannot add an account without a proxy unnoticed.
+- The string (trimmed, at most 1024 characters, no white space inside): `protocol` is `http`, `https`, `socks5`
+  or `socks5h`; `username` and `password` are percent-decoded, at most 256 characters each (the last `@` ends
+  them, the first `:` in them ends the user name; `@` needs a user name before it); `host` is a host name (at
+  most 253 characters, labels of letters, digits and hyphens, no trailing dot), an IPv4 address written as four
+  plain decimal numbers, or an IPv6 address in brackets; `port` is 1-65535; nothing may follow the port.
+- The gateway will connect to that address, so hosts that are obviously internal are refused: names without a
+  dot (`localhost`, `redis`), names ending in `.localhost`, `.local`, `.internal`; IPv4 in 0.0.0.0/8, 10/8,
+  100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 198.18/15, 224/3; IPv6 loopback, unspecified,
+  link-local (fe80::/10), unique-local (fc00::/7), and `::ffff:a.b.c.d` / `::a.b.c.d` with such an IPv4 address
+  inside. What a public name resolves to is not checked here.
+- The Worker asks the gateway for its proxies. One that is the same in protocol, host (case-insensitive),
+  port, user name and password is used again; otherwise a proxy named `ext-<host>:<port>` (cut to 64
+  characters) is created there. This happens after the limits and the template have been checked, so a start
+  that is refused creates no proxy.
+- Only the gateway's id of the proxy is kept (`oauth_flows.proxy_id`, `NULL` for none). It is sent in all three
+  gateway calls of the flow (generate-auth-url, exchange-code, create), and left out of all three for none.
+- The proxy string and its password are never written to D1, logged or returned.
 
 ### `POST /api/oauth/anthropic/start`
 
-Checks, in this order:
+Body: `{ proxy, template_account_id }` from an admin, `{ proxy }` from a member (of a member's body only
+`proxy` is read). Checks, in this order:
 
 | Status | When | Message |
 |---|---|---|
 | 503 | no OAuth key is configured | 添加账号功能尚未开启，请联系管理员。 |
 | 403 | a member without the permission or without a template | 您没有添加账号的权限，请联系管理员。 |
+| 400 | `proxy` is missing | 请填写代理，或选择不使用代理。（如果页面没有代理选项，请刷新页面） |
+| 400 | `proxy` is not `null` and not a proxy in the form above | 代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。 |
+| 400 | the proxy's host is obviously internal | 代理地址不能是本机或内网地址。 |
 | 400 | admin: `template_account_id` missing (请先选择参照账号) or not a positive integer (账号 ID 无效) | |
 | 409 | member: already has 50 accounts with source `authorized` | 每个成员最多添加 50 个账号，如需更多请联系管理员。 |
 | 429 | this gateway user, in the last hour, already has 10 links issued, or already made 30 attempts | 生成授权链接的次数过多，请 1 小时后再试。 |
 | 409 | the template does not exist, is not `anthropic` / `oauth`, or is in no group | member: 参照账号已不可用，请联系管理员重新设置。 admin: 参照账号已不可用，请换一个参照账号。 |
-| 502 | the gateway cannot be reached, answers with an error, or its link is not an `https:` URL | 暂时无法生成授权链接，请稍后重试。 |
+| 400 | the gateway answers the creation of the proxy with a 4xx | 代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。 |
+| 502 | the gateway cannot be reached or answers with an error (template, proxy list, proxy creation, link), or its link is not an `https:` URL | 暂时无法生成授权链接，请稍后重试。 |
 
 Two limits per gateway user per rolling hour, both counted in D1 in one transaction with the inserts they
 count, so parallel requests cannot exceed them:
@@ -213,7 +240,8 @@ count, so parallel requests cannot exceed them:
 From the moment the slot is taken the rest of the request is also handed to `waitUntil`, so the slot is given
 back even when the browser goes away. On success the flow is stored as `pending` with
 `expires_at = created_at + 25 min`, rows older than 7 days are deleted, and `oauth.start` is audited
-(`flow_id`, `member_id`, `template_account_id`).
+(`flow_id`, `member_id`, `template_account_id`, `proxy`: `"<protocol>://<host>:<port>"` without credentials or
+`"none"`, `proxy_id`: the gateway's id or `null`).
 
 ### `POST /api/oauth/anthropic/finish`
 
