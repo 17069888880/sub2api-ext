@@ -54,6 +54,9 @@ export type FlowLook = {
   template_account_id: number;
 };
 
+// A link that was issued and can still be used, as its owner is shown it again after a reload.
+export type PendingFlow = { id: string; auth_url: string; expires_at: number; created_at: number; proxy_label: string | null };
+
 export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 export const MAX_ATTEMPTS_PER_IP = 10;
 export const MAX_ATTEMPTS_PER_EMAIL = 10;
@@ -61,7 +64,8 @@ export const MAX_ASSIGNED_ACCOUNTS = 1000;
 export const MAX_AUTHORIZED_ACCOUNTS = 50;
 export const OAUTH_START_WINDOW_MS = 60 * 60 * 1000;
 export const MAX_OAUTH_STARTS = 10; // links issued per user per window
-export const MAX_OAUTH_START_ATTEMPTS = 30; // starts that reached the gateway per user per window, failed ones included
+// Starts and proxy tests that reached the gateway, per user per window, failed ones included.
+export const MAX_OAUTH_START_ATTEMPTS = 60;
 export const OAUTH_RESERVATION_MS = 2 * 60 * 1000; // a slot whose start never ended stops counting after this
 export const OAUTH_FLOW_TTL_MS = 25 * 60 * 1000; // inside the 30 minutes the gateway keeps its session
 export const OAUTH_FLOW_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
@@ -215,16 +219,85 @@ export class Db {
     return { attemptId: attempt.results[0].id, attempts: attempts.results[0].n, issued: issued.results[0].n };
   }
 
-  // Step 2 of a start: the gateway issued a link, the flow becomes usable. False when the slot
-  // is not there any more (it was dropped as abandoned): the link must then not be handed out.
-  async activateOauthFlow(id: string, gatewaySessionId: string, proxyId: number | null): Promise<boolean> {
+  // Step 2 of a start: the gateway issued a link, the flow becomes usable. The link and the
+  // proxy's label (never its credentials) are kept so the flow can be shown again after a reload.
+  // False when the slot is not there any more (it was dropped as abandoned): the link must then
+  // not be handed out.
+  async activateOauthFlow(
+    id: string,
+    link: { gatewaySessionId: string; authUrl: string; proxyId: number | null; proxyLabel: string | null },
+  ): Promise<boolean> {
     const row = await this.d1
       .prepare(
-        "UPDATE oauth_flows SET gateway_session_id = ?, proxy_id = ?, state = 'pending' WHERE id = ? AND gateway_session_id = '' RETURNING id",
+        `UPDATE oauth_flows SET gateway_session_id = ?, proxy_id = ?, auth_url = ?, proxy_label = ?, state = 'pending'
+         WHERE id = ? AND gateway_session_id = '' RETURNING id`,
       )
-      .bind(gatewaySessionId, proxyId, id)
+      .bind(link.gatewaySessionId, link.proxyId, link.authUrl, link.proxyLabel, id)
       .first<{ id: string }>();
     return row !== null;
+  }
+
+  // While a start is under way its slot already names the gateway proxy it is going to use, so
+  // that nobody else takes that proxy record for unused and deletes it (see proxyNeeded).
+  async noteProxyOfSlot(id: string, proxyId: number): Promise<void> {
+    await this.d1.prepare("UPDATE oauth_flows SET proxy_id = ? WHERE id = ? AND gateway_session_id = ''").bind(proxyId, id).run();
+  }
+
+  // Whether a flow other than `exceptFlow` may still use this gateway proxy: a start under way,
+  // a link that is still valid, or a finish at work. (Accounts that use it are the gateway's to know.)
+  async proxyNeeded(proxyId: number, exceptFlow: string | null, now: number): Promise<boolean> {
+    const row = await this.d1
+      .prepare(
+        `SELECT id FROM oauth_flows
+         WHERE proxy_id = ? AND id IS NOT ?
+           AND (gateway_session_id = '' OR state = 'exchanging' OR (state = 'pending' AND expires_at > ?)) LIMIT 1`,
+      )
+      .bind(proxyId, exceptFlow, now)
+      .first<{ id: string }>();
+    return row !== null;
+  }
+
+  // The caller's own links that can still be finished, newest first. `member` is the member row of
+  // the session (null for an admin); a member's links made with another template than the member
+  // has now are void and left out, as finish would refuse them.
+  async pendingOauthFlows(uid: number, member: { id: number; templateId: number | null } | null, now: number): Promise<PendingFlow[]> {
+    const own = "uid = ? AND state = 'pending' AND expires_at > ? AND auth_url IS NOT NULL AND gateway_session_id != ''";
+    const cols = 'id, auth_url, expires_at, created_at, proxy_label';
+    const order = 'ORDER BY created_at DESC, id LIMIT 20';
+    const query = member
+      ? this.d1
+          .prepare(`SELECT ${cols} FROM oauth_flows WHERE ${own} AND member_id = ? AND template_account_id = ? ${order}`)
+          .bind(uid, now, member.id, member.templateId)
+      : this.d1.prepare(`SELECT ${cols} FROM oauth_flows WHERE ${own} AND member_id IS NULL ${order}`).bind(uid, now);
+    return (await query.all<PendingFlow>()).results;
+  }
+
+  // One statement, so a link cannot be cancelled and claimed by finish at the same time: of the
+  // two, whichever comes first finds it 'pending'. Only the caller's own flow is touched.
+  async cancelOauthFlow(id: string, uid: number, memberId: number | null): Promise<boolean> {
+    const row = await this.d1
+      .prepare("UPDATE oauth_flows SET state = 'canceled' WHERE id = ? AND uid = ? AND member_id IS ? AND state = 'pending' RETURNING id")
+      .bind(id, uid, memberId)
+      .first<{ id: string }>();
+    return row !== null;
+  }
+
+  // A proxy test counts against the same hourly budget of attempts as a start (see
+  // reserveOauthFlow); it takes no slot, as it issues no link. Returns the attempts in the window,
+  // this one included.
+  async beginOauthAttempt(uid: number, now: number): Promise<{ attemptId: number; attempts: number }> {
+    const since = now - OAUTH_START_WINDOW_MS;
+    const [, attempt, attempts] = await this.d1.batch<Record<string, number>>([
+      this.d1.prepare('DELETE FROM oauth_start_attempts WHERE at <= ?').bind(since),
+      this.d1.prepare('INSERT INTO oauth_start_attempts (uid, at) VALUES (?, ?) RETURNING id').bind(uid, now),
+      this.d1.prepare('SELECT COUNT(*) AS n FROM oauth_start_attempts WHERE uid = ? AND at > ?').bind(uid, since),
+    ]);
+    return { attemptId: attempt.results[0].id, attempts: attempts.results[0].n };
+  }
+
+  // An attempt refused for being over the budget is not counted, so asking again does not prolong the wait.
+  async forgetOauthAttempt(attemptId: number): Promise<void> {
+    await this.d1.prepare('DELETE FROM oauth_start_attempts WHERE id = ?').bind(attemptId).run();
   }
 
   // Gives the slot back when a start did not produce a link. The attempt stays counted, unless

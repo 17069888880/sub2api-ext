@@ -1,7 +1,8 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, liveText } from '../dom.js';
 import { platformType, statusBadge, onOff, capacity, usageWindows } from '../format.js';
-import { openAddAccountDialog } from './add-account.js';
+import { confirmDialog } from '../confirm.js';
+import { openAddAccountDialog, readFlow } from './add-account.js';
 
 const REFRESH_MS = 30_000;
 // The server answers from its stored snapshot and refreshes it behind the answer; while it says
@@ -20,6 +21,11 @@ export function renderAccounts(container, ctx) {
   let polls = 0; // follow-up requests made in a row that were still answered "refreshing"
   let pollTimer = null;
   let snapshotAt = null; // updated_at of the previous answer
+  // Authorizations this user started and can still finish, shown as "待授权" rows above the accounts.
+  const canAdd = Boolean(ctx.user.can_add_accounts);
+  let pending = [];
+  let shown = null; // what the table was last drawn from, to draw it again when only the pending rows change
+  const dialogs = new Set();
 
   const updated = h('span', { class: 'page-meta', 'aria-live': 'off' });
   const updating = h('span', { class: 'page-meta', hidden: true, text: '正在更新…' });
@@ -29,8 +35,8 @@ export function renderAccounts(container, ctx) {
   // A list request that was already on its way when the account was added cannot contain it:
   // let that one end, then ask once more, so the new row shows without waiting for the next refresh.
   const reloadAfterAdd = () => { const again = () => load(); (inflight || Promise.resolve()).then(again, again); };
-  const addBtn = ctx.user.can_add_accounts
-    ? h('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '添加账号', onclick: () => openAddAccountDialog(ctx.user, reloadAfterAdd) })
+  const addBtn = canAdd
+    ? h('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '添加账号', onclick: () => openDialog() })
     : null;
 
   mount(container,
@@ -65,8 +71,93 @@ export function renderAccounts(container, ctx) {
     liveText(usageNote);
   }
 
+  /* ---------- pending authorizations ---------- */
+
+  /** Reads them from the server. A failed read keeps the rows that are shown; the next refresh tries again. */
+  async function loadPending() {
+    if (!canAdd) return;
+    try {
+      const data = await Api.oauthPending();
+      if (alive) pending = (Array.isArray(data.flows) ? data.flows : []).map(readFlow).filter(Boolean);
+    } catch { /* a 401 is dealt with by the API layer */ }
+  }
+
+  const redraw = () => { if (shown) renderTable(shown.accounts, shown.usagePending); };
+  /** The row button with this data-act, or the page's main button when that row is gone. */
+  const actButton = (act) => (act && [...body.querySelectorAll('[data-act]')].find((b) => b.dataset.act === act)) || addBtn || refreshBtn;
+  /** After a dialog closed: if the button that opened it was redrawn meanwhile, the focus is nowhere; put it back. */
+  const focusBack = (act) => { if (alive && document.activeElement === document.body) actButton(act).focus(); };
+
+  /** The add-account dialog: a new one, or at its second step for a pending authorization (resume). */
+  function openDialog(resume) {
+    openAddAccountDialog(ctx.user, {
+      resume,
+      onAdded: reloadAfterAdd,
+      onClosed: (added) => {
+        focusBack(resume ? `go:${resume.id}` : '');
+        // Closed without adding: a link made in the dialog is pending now, and a continued one may have ended.
+        if (!added && alive) loadPending().then(redraw);
+      },
+    });
+  }
+
+  function cancelPending(f) {
+    const dlg = confirmDialog({
+      title: '取消这次授权',
+      message: '确定取消吗？取消后这个授权链接就不能用了，已经拿到的授权码也会作废。',
+      okText: '取消授权', okBusy: '取消中...', cancelText: '先不取消', danger: true,
+      action: async () => {
+        let over = '';
+        try {
+          await Api.oauthCancel(f.id);
+        } catch (err) {
+          if (!err.body || err.body.flow_ended !== true) throw err;
+          over = err.message; // it had ended already (finished, run out, cancelled elsewhere): the row just goes
+        }
+        if (!alive) return;
+        pending = pending.filter((x) => x.id !== f.id);
+        redraw();
+        toast(over || '已取消这次授权。', over ? 'info' : 'success');
+      },
+    });
+    dialogs.add(dlg);
+    dlg.addEventListener('close', () => { dialogs.delete(dlg); focusBack(`cancel:${f.id}`); });
+  }
+
+  function pendingRow(f) {
+    const what = f.proxy ? `代理 ${f.proxy}` : '不使用代理';
+    let validity = '链接还在有效期内';
+    if (f.deadline) {
+      const left = h('span', { class: 'mono', dataset: { until: String(f.deadline), fmt: 'left' } });
+      liveText(left);
+      validity = [left, ' 后失效'];
+    }
+    return h('tr', { class: 'pending-row' },
+      h('td', { class: 'td-title', 'data-label': COLUMNS[0] },
+        h('span', { class: 'cell-name', text: '新账号' }), ' ', h('span', { class: 'badge st-pending', text: '待授权' }),
+      ),
+      h('td', { class: 'td-wide', colspan: String(COLUMNS.length - 1) }, h('div', { class: 'pending-info' },
+        h('span', { text: what }),
+        h('span', { class: 'muted' }, validity),
+        h('span', { class: 'row-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '继续', 'aria-label': `继续授权（${what}）`, dataset: { act: `go:${f.id}` }, onclick: () => openDialog(f) }),
+          h('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: '取消', 'aria-label': `取消授权（${what}）`, dataset: { act: `cancel:${f.id}` }, onclick: () => cancelPending(f) }),
+        ),
+      )),
+    );
+  }
+
   function renderTable(accounts, usagePending) {
-    if (!accounts.length) {
+    shown = { accounts, usagePending };
+    pending = pending.filter((f) => !f.deadline || f.deadline > Date.now()); // a row leaves when its link runs out
+    // The rows are built anew each time: a row button that has the keyboard focus gets it back afterwards.
+    const focused = body.contains(document.activeElement) ? document.activeElement.dataset.act || '' : null;
+    draw(accounts, usagePending);
+    if (focused !== null) actButton(focused).focus();
+  }
+
+  function draw(accounts, usagePending) {
+    if (!accounts.length && !pending.length) {
       mount(body, h('div', { class: 'card empty' },
         h('div', { class: 'empty-title', text: ctx.user.role === 'admin' ? '暂无账号' : '管理员还没有给你分配账号' }),
         h('div', { text: ctx.user.role === 'admin' ? '网关中还没有可显示的账号。' : '分配后会显示在这里，页面每 30 秒自动刷新。' }),
@@ -87,9 +178,9 @@ export function renderAccounts(container, ctx) {
     ));
     mount(body, h('div', { class: 'card table-wrap' },
       h('table', { class: 'data stack' },
-        h('caption', { class: 'sr-only', text: `共 ${accounts.length} 个账号` }),
+        h('caption', { class: 'sr-only', text: `共 ${accounts.length} 个账号${pending.length ? `，另有 ${pending.length} 个待授权` : ''}` }),
         h('thead', {}, h('tr', {}, COLUMNS.map((c) => h('th', { scope: 'col', text: c })))),
-        h('tbody', {}, rows),
+        h('tbody', {}, pending.map(pendingRow), rows),
       ),
     ));
   }
@@ -106,7 +197,7 @@ export function renderAccounts(container, ctx) {
     clearTimeout(pollTimer); // any request replaces a follow-up that was still waiting
     if (manual) polls = 0;
     try {
-      const data = await Api.accounts();
+      const [data] = await Promise.all([Api.accounts(), loadPending()]);
       if (!alive) return;
       const accounts = Array.isArray(data.accounts) ? data.accounts : [];
       lastFetch = Date.now();
@@ -149,6 +240,7 @@ export function renderAccounts(container, ctx) {
   refreshBtn.addEventListener('click', () => withBusy(refreshBtn, () => load({ manual: true }), '刷新中...'));
 
   function tick() {
+    if (pending.some((f) => f.deadline && f.deadline <= Date.now())) redraw();
     if (!document.hidden && Date.now() - lastFetch >= REFRESH_MS) load();
   }
   function onVisibility() {
@@ -164,5 +256,6 @@ export function renderAccounts(container, ctx) {
     clearInterval(timer);
     clearTimeout(pollTimer);
     document.removeEventListener('visibilitychange', onVisibility);
+    dialogs.forEach((d) => { if (d.open) d.close(); }); // the add-account dialog closes itself when the page is left
   };
 }

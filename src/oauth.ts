@@ -29,10 +29,11 @@ import {
   type GatewayAccountDetail,
   type GatewayClient,
   type GatewayProxy,
+  type GatewayProxyTest,
   type GatewayRefusal,
   type OauthTokens,
 } from './gateway.ts';
-import { HttpError, json, readJson, MSG, type Router } from './http.ts';
+import { HttpError, json, readJson, MSG, proxyTestFailedMessage, type Router } from './http.ts';
 import { parseProxy, proxyLabel, proxyName, sameProxy, type ProxySpec } from './proxy.ts';
 
 export const OAUTH_GATEWAY_TIMEOUT_MS = 25_000;
@@ -284,18 +285,61 @@ function proxyChoice(raw: unknown): ProxySpec | null {
   return parsed;
 }
 
-// The gateway's id for this proxy: the identical one it already has, else a new one. `known` is
-// the gateway's list, passwords included; nothing of it, and nothing of `proxy`, is logged.
-async function gatewayProxyId(gw: GatewayClient, proxy: ProxySpec, known: GatewayProxy[]): Promise<number> {
+// The gateway's record of this proxy: the identical one it already has, else a new one
+// (`created`). `known` is the gateway's list, passwords included; nothing of it, and nothing of
+// `proxy`, is logged.
+async function gatewayProxy(gw: GatewayClient, proxy: ProxySpec, known: GatewayProxy[]): Promise<{ id: number; created: boolean }> {
   const same = known.find((p) => sameProxy(p, proxy));
-  if (same) return same.id;
+  if (same) return { id: same.id, created: false };
   const { protocol, host, port, username, password } = proxy;
   const made = await gw.createProxy({ name: proxyName(proxy), protocol, host, port, username, password }, crypto.randomUUID());
-  if (made.ok) return made.id;
+  if (made.ok) return { id: made.id, created: true };
   // A 4xx is the gateway saying it does not accept this proxy; anything else is the gateway failing.
   if (made.status < 400 || made.status >= 500) throw new GatewayError(`/api/v1/admin/proxies: status ${made.status}`);
-  console.error('oauth start: the gateway refused the proxy', made.status, made.reason);
+  console.error('oauth: the gateway refused the proxy', made.status, made.reason);
   throw new HttpError(400, MSG.proxyInvalid);
+}
+
+// What the gateway's test of a proxy came to, in the Worker's own words.
+export type ProxyTestResult = { ok: boolean; latency_ms?: number; ip?: string; country?: string; region?: string; city?: string; reason?: string };
+
+// The gateway's message about a failed test may quote the proxy's address or its credentials.
+// It is only searched for what kind of failure it was; one of our own short texts goes out.
+export function proxyFailureReason(message: unknown): string {
+  const m = typeof message === 'string' ? message.toLowerCase() : '';
+  if (/timeout|timed out|deadline exceeded|超时/.test(m)) return MSG.proxyTimeout;
+  if (/refused|拒绝/.test(m)) return MSG.proxyRefused;
+  if (/\b407\b|auth|unauthori[sz]ed|username|password|credential|认证|验证失败|用户名|密码/.test(m)) return MSG.proxyAuthFailed;
+  if (/no such host|\bdns\b|resolve|lookup|name or service not known|getaddrinfo|nxdomain|解析/.test(m)) return MSG.proxyDnsFailed;
+  return MSG.proxyUnusable;
+}
+
+// Where the proxy comes out, as the gateway reports it: plain short names, nothing that looks like an address.
+const placeName = (v: unknown): string | undefined => (typeof v === 'string' && /^[^\u0000-\u001f\u007f@:/\\]{1,64}$/.test(v.trim()) ? v.trim() : undefined);
+
+export function proxyTestResult(answer: GatewayProxyTest): ProxyTestResult {
+  if (answer.success !== true) return { ok: false, reason: proxyFailureReason(answer.message) };
+  const result: ProxyTestResult = { ok: true };
+  if (typeof answer.latency_ms === 'number' && Number.isFinite(answer.latency_ms) && answer.latency_ms >= 0) result.latency_ms = Math.round(answer.latency_ms);
+  // The exit address of the proxy; an IPv4 or IPv6 address and nothing else.
+  if (typeof answer.ip_address === 'string' && /^[0-9a-f:.]{2,45}$/i.test(answer.ip_address)) result.ip = answer.ip_address;
+  for (const k of ['country', 'region', 'city'] as const) {
+    const name = placeName(answer[k]);
+    if (name) result[k] = name;
+  }
+  return result;
+}
+
+// After a failed test: the proxy record this request had just created is removed again, unless a
+// flow counts on it by now (`exceptFlow` is the caller's own). Best effort; the gateway itself
+// refuses to delete a proxy that an account uses.
+async function dropUnusedProxy(ctx: Ctx, gw: GatewayClient, proxyId: number, exceptFlow: string | null): Promise<void> {
+  try {
+    if (await ctx.db.proxyNeeded(proxyId, exceptFlow, ctx.now())) return;
+    if (!(await gw.deleteProxy(proxyId))) console.error('oauth: the gateway did not delete the proxy record of a failed test', proxyId);
+  } catch (e) {
+    console.error('oauth: could not remove the proxy record of a failed test', proxyId, e instanceof GatewayError ? e.detail : e instanceof Error ? e.message : e);
+  }
 }
 
 // The slot is given back unless a link comes out, so only links that were actually issued count
@@ -324,10 +368,21 @@ async function issueLink(
     if (o.proxy && proxiesRead) {
       const proxies = await proxiesRead;
       if (!proxies.ok) throw proxies.error;
-      proxyId = await gatewayProxyId(gw, o.proxy, proxies.value);
+      const found = await gatewayProxy(gw, o.proxy, proxies.value);
+      // The slot names the proxy before the test, so that a failed test elsewhere of the very
+      // same proxy does not remove the record this start is about to rely on.
+      await ctx.db.noteProxyOfSlot(o.flowId, found.id);
+      // No link for a proxy that does not work: the gateway tries it first.
+      const test = proxyTestResult(await gw.testProxy(found.id));
+      if (!test.ok) {
+        if (found.created) await dropUnusedProxy(ctx, gw, found.id, o.flowId);
+        throw new HttpError(400, proxyTestFailedMessage(test.reason ?? MSG.proxyUnusable));
+      }
+      proxyId = found.id;
     }
     const link = await gw.generateAuthUrl(proxyId);
-    if (!(await ctx.db.activateOauthFlow(o.flowId, link.sessionId, proxyId))) {
+    const kept = { gatewaySessionId: link.sessionId, authUrl: link.authUrl, proxyId, proxyLabel: o.proxy ? proxyLabel(o.proxy) : null };
+    if (!(await ctx.db.activateOauthFlow(o.flowId, kept))) {
       throw new GatewayError('oauth start: the slot was gone when the link arrived');
     }
     authUrl = link.authUrl;
@@ -352,6 +407,64 @@ async function issueLink(
   };
   await ctx.db.audit(session.email, 'oauth.start', detail, o.now);
   return json({ flow_id: o.flowId, auth_url: authUrl, expires_at: o.now + OAUTH_FLOW_TTL_MS });
+}
+
+// Tests a proxy the way start would, without making a link: found or created on the gateway,
+// tried by the gateway, and what came of it told in our own words.
+async function proxyTest(ctx: Ctx, { session, member }: Authed): Promise<Response> {
+  const gw = ctx.gwOauth;
+  if (!gw) throw new HttpError(503, MSG.oauthDisabled);
+  if (!canAddAccounts(ctx.env, member)) throw new HttpError(403, MSG.oauthNotAllowed);
+  // Here a proxy has to be named; there is nothing to test about "none".
+  const raw = (await readJson(ctx.request)).proxy;
+  const proxy = proxyChoice(typeof raw === 'string' ? raw : '');
+  if (!proxy) throw new HttpError(400, MSG.proxyInvalid);
+
+  // Tests count against the same hourly budget of attempts as starts.
+  const now = ctx.now();
+  const attempt = await ctx.db.beginOauthAttempt(session.uid, now);
+  if (attempt.attempts > MAX_OAUTH_START_ATTEMPTS) {
+    await ctx.db.forgetOauthAttempt(attempt.attemptId);
+    throw new HttpError(429, MSG.proxyTooManyTests);
+  }
+  // Handed to waitUntil too: a record created for the test is removed even when the client goes away.
+  const work = runProxyTest(ctx, gw, session.email, proxy, now);
+  ctx.waitUntil(work.then(ignore, ignore));
+  return work;
+}
+
+async function runProxyTest(ctx: Ctx, gw: GatewayClient, actor: string, proxy: ProxySpec, now: number): Promise<Response> {
+  let result: ProxyTestResult;
+  try {
+    const found = await gatewayProxy(gw, proxy, await gw.listProxies());
+    result = proxyTestResult(await gw.testProxy(found.id));
+    if (!result.ok && found.created) await dropUnusedProxy(ctx, gw, found.id, null);
+  } catch (e) {
+    if (!(e instanceof GatewayError)) throw e;
+    console.error('oauth proxy test: gateway failure', e.detail);
+    throw new HttpError(502, MSG.oauthStartFailed);
+  }
+  await ctx.db.audit(actor, 'oauth.proxy_test', { proxy: proxyLabel(proxy), ok: result.ok }, now);
+  return json(result);
+}
+
+// The caller's links that can still be finished, so a page that was reloaded can show them again.
+async function pending(ctx: Ctx, { session, member }: Authed): Promise<Response> {
+  // Without the key, or for a member whose permission is off, nothing can be finished: nothing is listed.
+  if (!ctx.gwOauth || (member && member.can_add_accounts !== 1)) return json({ flows: [] });
+  const own = member ? { id: member.id, templateId: member.add_template_account_id } : null;
+  const flows = await ctx.db.pendingOauthFlows(session.uid, own, ctx.now());
+  return json({
+    flows: flows.map((f) => ({ flow_id: f.id, auth_url: f.auth_url, expires_at: f.expires_at, created_at: f.created_at, proxy: f.proxy_label })),
+  });
+}
+
+async function cancel(ctx: Ctx, { session, member }: Authed): Promise<Response> {
+  const flowId = (await readJson(ctx.request)).flow_id;
+  if (typeof flowId !== 'string' || !flowId || flowId.length > 64) throw new HttpError(400, MSG.badRequest);
+  if (!(await ctx.db.cancelOauthFlow(flowId, session.uid, member?.id ?? null))) throw flowEnded(400, MSG.oauthFlowOver);
+  await ctx.db.audit(session.email, 'oauth.cancel', { flow_id: flowId, member_id: member?.id ?? null }, ctx.now());
+  return json({ ok: true });
 }
 
 // A finish that ends the claimed flow: what to record and what to tell the user.
@@ -588,5 +701,8 @@ async function record(ctx: Ctx, actor: string, flow: OauthFlow, account: MergedA
 export function registerOauthRoutes(router: Router<Ctx>, requireSession: (ctx: Ctx) => Promise<Authed>): void {
   router
     .on('POST', '/api/oauth/anthropic/start', async (ctx) => start(ctx, await requireSession(ctx)))
-    .on('POST', '/api/oauth/anthropic/finish', async (ctx) => finish(ctx, await requireSession(ctx)));
+    .on('POST', '/api/oauth/anthropic/finish', async (ctx) => finish(ctx, await requireSession(ctx)))
+    .on('GET', '/api/oauth/anthropic/pending', async (ctx) => pending(ctx, await requireSession(ctx)))
+    .on('POST', '/api/oauth/anthropic/cancel', async (ctx) => cancel(ctx, await requireSession(ctx)))
+    .on('POST', '/api/oauth/anthropic/proxy-test', async (ctx) => proxyTest(ctx, await requireSession(ctx)));
 }

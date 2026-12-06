@@ -1,6 +1,7 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, formatDateTime, formatAgo } from '../dom.js';
 import { templateCandidates, templateLabel } from '../format.js';
+import { confirmDialog as openConfirm } from '../confirm.js';
 import { openAssignDialog } from './assign.js';
 
 const COLS = ['邮箱', '备注', '启用', '最后登录', '已分配账号', '允许添加账号', '参照账号', '操作'];
@@ -303,36 +304,11 @@ export function renderMembers(container, ctx) {
     input.select();
   }
 
-  /** In-page confirmation. action() runs the request; return true to close the dialog. */
-  function confirmDialog({ title, message, okText, okBusy, danger, action }) {
-    const okBtn = h('button', { type: 'button', class: danger ? 'btn btn-danger' : 'btn btn-primary', text: okText });
-    const cancelBtn = h('button', { type: 'button', class: 'btn', text: '取消' });
-    const dlg = h('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
-      h('div', { class: 'dlg-body' },
-        h('h2', { id: 'confirm-title', text: title }),
-        h('p', { text: message }),
-      ),
-      h('div', { class: 'dlg-foot' }, cancelBtn, okBtn),
-    );
-    const close = () => { if (dlg.open) dlg.close(); };
-    dlg.addEventListener('close', () => { dlg.remove(); dialogs.delete(dlg); });
-    dlg.addEventListener('cancel', (e) => { if (okBtn.disabled) e.preventDefault(); });
-    cancelBtn.addEventListener('click', close);
-    okBtn.addEventListener('click', () => withBusy(okBtn, async () => {
-      cancelBtn.disabled = true;
-      try {
-        await action();
-        close();
-      } catch (err) {
-        cancelBtn.disabled = false;
-        if (err.status === 401) { close(); return; } // session expired: the API handler already went to login
-        toast(`${okText}失败：${err.message}`, 'error');
-      }
-    }, okBusy));
-    document.body.appendChild(dlg);
+  /** A confirmation opened from this page; it is closed with the page like the other dialogs. */
+  function confirmDialog(opts) {
+    const dlg = openConfirm(opts);
     dialogs.add(dlg);
-    dlg.showModal();
-    cancelBtn.focus();
+    dlg.addEventListener('close', () => dialogs.delete(dlg));
   }
 
   function confirmDelete(m) {

@@ -51,6 +51,17 @@ export const MIXED_CHANNEL_WARNING = 'MIXED_CHANNEL_WARNING';
 // A proxy as GET /api/v1/admin/proxies/all lists it. `password` is a secret.
 export type GatewayProxy = { id: number; protocol?: unknown; host?: unknown; port?: unknown; username?: unknown; password?: unknown };
 
+// What POST /api/v1/admin/proxies/:id/test answers. Nothing in it is passed on as it is.
+export type GatewayProxyTest = {
+  success?: unknown;
+  message?: unknown;
+  latency_ms?: unknown;
+  ip_address?: unknown;
+  city?: unknown;
+  region?: unknown;
+  country?: unknown;
+};
+
 export type GatewayWindow = { utilization?: number; utilization_unknown?: boolean; resets_at?: string | null } | null;
 export type GatewayUsage = Record<string, GatewayWindow | unknown>;
 
@@ -312,6 +323,22 @@ export class GatewayClient {
     const d = body.data;
     if (status !== 200 || body.code !== 0 || !d || !Number.isSafeInteger(d.id) || (d.id as number) <= 0) return refusal(status, body);
     return { ok: true, id: d.id as number };
+  }
+
+  // The gateway's own test of one of its proxies: it connects through it and reports. The answer
+  // is a success (HTTP 200) also when the proxy does not work; `message` is then the gateway's
+  // free text, which may quote the proxy's address or credentials and is for keywords only.
+  async testProxy(id: number): Promise<GatewayProxyTest> {
+    const data = await this.admin<GatewayProxyTest>(`/api/v1/admin/proxies/${id}/test`, { method: 'POST' });
+    if (typeof data !== 'object') throw new GatewayError(`/api/v1/admin/proxies/${id}/test: not an object`);
+    return data;
+  }
+
+  // Removes a proxy record. The gateway refuses when an account uses the proxy. False when it
+  // was not deleted, whatever the reason; a network error or timeout throws.
+  async deleteProxy(id: number): Promise<boolean> {
+    const { status, body } = await this.keyed(`/api/v1/admin/proxies/${id}`, { method: 'DELETE' });
+    return status === 200 && body.code === 0;
   }
 }
 

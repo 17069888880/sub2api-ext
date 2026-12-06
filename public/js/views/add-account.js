@@ -1,19 +1,11 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, liveText } from '../dom.js';
 import { templateCandidates, templateLabel } from '../format.js';
+import { PROTOCOLS, parseProxy, proxyProblem, buildProxy, describeProxyTest } from '../proxy.js';
 
 // A remaining time outside (0, 1 h] means this device's clock is off: no countdown then, the server decides.
 const MAX_PLAUSIBLE_TTL_MS = 60 * 60_000;
 const LIST_NOT_READY = '参照账号列表还没有加载出来，请稍候；如果加载失败，请先点「重试」。';
-const PROXY_BAD = '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。';
-// protocol://[user[:password]@]host:port. Loose on purpose (anything the server could accept
-// passes): it only catches a wrong shape before a request is made; the server does the real check.
-const PROXY_SHAPE = /^(?:https?|socks5h?):\/\/(?:\S*@)?(?:\[[0-9a-f:.%]+\]|[^\s:/?#@[\]]+):(\d{1,5})\/?$/i;
-
-function proxyLooksRight(s) {
-  const m = s.length <= 1024 ? PROXY_SHAPE.exec(s) : null;
-  return !!m && Number(m[1]) >= 1 && Number(m[1]) <= 65535;
-}
 
 /**
  * Whether a failed finish used the link up, so a new one is needed. The server says so with
@@ -25,29 +17,47 @@ function flowEnded(err) {
   return typeof flag === 'boolean' ? flag : /重新生成|生成新的/.test(err.message);
 }
 
-/** The parts of the start answer the dialog needs, or null when the answer cannot be used. */
-function parseStart(res) {
-  const id = res && typeof res.flow_id === 'string' ? res.flow_id : '';
+/**
+ * A started authorization as the server describes it (the answer of start, or a row of the pending
+ * list): { id, url, deadline, proxy }, or null when it cannot be used. deadline is when the link runs
+ * out by this device's clock, null when that cannot be told; proxy is the label of the pending list.
+ */
+export function readFlow(row) {
+  const id = row && typeof row.flow_id === 'string' ? row.flow_id : '';
   let url = null;
-  try { url = new URL(res.auth_url); } catch { url = null; }
+  try { url = new URL(row.auth_url); } catch { url = null; }
   if (!id || !url || url.protocol !== 'https:') return null;
-  return { id, url: url.href, expires: toMs(res.expires_at) };
+  const expires = toMs(row.expires_at);
+  const left = expires === null ? NaN : expires - Date.now();
+  return {
+    id,
+    url: url.href,
+    deadline: left > 0 && left <= MAX_PLAUSIBLE_TTL_MS ? expires : null,
+    proxy: typeof row.proxy === 'string' && row.proxy ? row.proxy : null,
+  };
 }
 
 /**
  * Opens the "add a Claude account" dialog: generate an authorization link, sign in on Claude's page,
- * paste the code back. user is ctx.user; onAdded(account) runs after the account was created.
+ * paste the code back. user is ctx.user.
+ * resume: a flow from readFlow() that was started earlier; the dialog then opens at step 2 for it.
+ * onAdded(account) runs after the account was created; onClosed(added) whenever the dialog is closed.
  * The proxy, the link and the code are kept in this dialog's memory only (never in web storage) and dropped on close.
  */
-export function openAddAccountDialog(user, onAdded) {
+export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, onClosed = () => {} } = {}) {
   const isAdmin = user.role === 'admin';
   let step = 1;
   let busy = false;
+  let added = false;
+  let blank = Boolean(resume); // opened on a pending flow: nothing has been entered on step 1 yet
   let flow = null; // { id, url, deadline: ms | null, sent: the code went to the server at least once }
   let expiryTimer = null;
   let templates = null; // admin only; null while loading or after a failed load
   let templateLoads = 0; // only the latest load of the list may fill the select
   let chosen = ''; // admin only: the template picked in the select, kept when the list is read again
+  let testing = false; // a proxy test is running
+  let testRun = 0; // a test result only counts for the proxy parts as they were when the test started
+  let pasted = ''; // the text the proxy parts were last filled from
 
   const errorBox = h('div', { class: 'form-error', role: 'alert', hidden: true });
 
@@ -58,13 +68,31 @@ export function openAddAccountDialog(user, onAdded) {
   // The proxy is never copied from the template: whoever adds the account enters one, or says "none".
   const proxyOn = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-on', value: 'on', checked: true });
   const proxyOff = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-off', value: 'off', 'aria-describedby': 'oauth-proxy-off-note' });
-  const proxyIn = h('input', {
-    class: 'input', id: 'oauth-proxy', type: 'text', name: 'oauth-proxy', maxlength: '1024', placeholder: 'socks5://用户名:密码@主机:端口',
-    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-label': '代理地址', 'aria-describedby': 'oauth-proxy-hint',
+  // One box to paste into; what is recognised lands in the fields below it, and the fields are what gets sent.
+  const plain = { autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' };
+  const pasteIn = h('textarea', {
+    class: 'input', id: 'oauth-proxy-paste', name: 'oauth-proxy-paste', rows: '2', maxlength: '2048', ...plain,
+    placeholder: '把代理粘贴到这里，会自动拆开。例如 socks5://用户名:密码@主机:端口，或 主机:端口:用户名:密码',
+    'aria-label': '粘贴代理', 'aria-describedby': 'oauth-proxy-note',
   });
-  const proxyBox = h('div', { class: 'field' },
-    proxyIn,
-    h('span', { class: 'hint', id: 'oauth-proxy-hint', text: '这个账号以后的请求都走这个代理。支持 http、https、socks5、socks5h。' }),
+  const pasteNote = h('div', { class: 'hint paste-note', id: 'oauth-proxy-note', role: 'status' });
+  const protoSel = h('select', { class: 'input', id: 'oauth-proxy-protocol' }, PROTOCOLS.map((p) => h('option', { value: p, text: p })));
+  const hostIn = h('input', { class: 'input', id: 'oauth-proxy-host', type: 'text', name: 'oauth-proxy-host', maxlength: '255', placeholder: '域名或 IP', ...plain });
+  const portIn = h('input', { class: 'input', id: 'oauth-proxy-port', type: 'text', name: 'oauth-proxy-port', maxlength: '5', inputmode: 'numeric', placeholder: '1080', ...plain });
+  const userIn = h('input', { class: 'input', id: 'oauth-proxy-user', type: 'text', name: 'oauth-proxy-user', maxlength: '256', placeholder: '没有就留空', ...plain });
+  // Plain text on purpose: the point of showing the parts is to check them.
+  const passIn = h('input', { class: 'input', id: 'oauth-proxy-pass', type: 'text', name: 'oauth-proxy-pass', maxlength: '256', placeholder: '没有就留空', ...plain });
+  const proxyFields = [protoSel, hostIn, portIn, userIn, passIn];
+  const part = (cls, input, label) => h('div', { class: `field ${cls}` }, h('label', { for: input.id, text: label }), input);
+  const testBtn = h('button', { type: 'button', class: 'btn btn-sm', text: '测试代理' });
+  const testResult = h('span', { class: 'proxy-result', role: 'status' });
+  const proxyBox = h('div', {},
+    pasteIn,
+    pasteNote,
+    h('div', { class: 'proxy-parts a' }, part('p-protocol', protoSel, '协议'), part('', hostIn, '主机'), part('', portIn, '端口')),
+    h('div', { class: 'proxy-parts b' }, part('', userIn, '用户名'), part('', passIn, '密码')),
+    h('div', { class: 'proxy-test' }, testBtn, testResult),
+    h('div', { class: 'hint', text: '这个账号以后的请求都走这个代理。生成授权链接前会先测试它能不能用。' }),
   );
   const proxyOffNote = h('div', { class: 'caution', id: 'oauth-proxy-off-note', hidden: true, text: '不使用代理时，这个账号的请求会从平台服务器直接发出。' });
   const step1 = h('div', {},
@@ -114,6 +142,7 @@ export function openAddAccountDialog(user, onAdded) {
     h('div', { class: 'link-actions' }, openLink, copyBtn, copyNote),
     manualField,
     h('div', { class: 'link-valid' }, validity, regenBtn),
+    h('div', { class: 'hint step-note', text: '不小心关掉或刷新了页面也没关系：在账号列表的「待授权」里可以继续。' }),
     h('div', { class: 'field' },
       h('label', { for: 'oauth-code', text: '授权码' }),
       codeIn,
@@ -146,6 +175,7 @@ export function openAddAccountDialog(user, onAdded) {
 
   function showStep(n) {
     step = n;
+    if (n === 1) blank = false;
     step1.hidden = n !== 1;
     step2.hidden = n !== 2;
     genBtn.hidden = n !== 1;
@@ -168,18 +198,17 @@ export function openAddAccountDialog(user, onAdded) {
     codeIn.removeAttribute('aria-invalid');
   }
 
-  function useFlow(start) {
+  /** Shows step 2's link for a flow from readFlow(): one just started, or one picked up from the pending list. */
+  function useFlow(f) {
     clearFlow();
-    const left = start.expires === null ? NaN : start.expires - Date.now();
-    const deadline = left > 0 && left <= MAX_PLAUSIBLE_TTL_MS ? start.expires : null;
-    flow = { id: start.id, url: start.url, deadline, sent: false };
+    flow = { id: f.id, url: f.url, deadline: f.deadline, sent: false };
     openLink.href = flow.url;
-    if (deadline) {
+    if (flow.deadline) {
       // Kept current by the page's one-second ticker (dom.js); not a live region, so it is not read out every second.
-      const leftEl = h('span', { class: 'mono', dataset: { until: String(deadline), fmt: 'left' } });
+      const leftEl = h('span', { class: 'mono', dataset: { until: String(flow.deadline), fmt: 'left' } });
       liveText(leftEl);
       mount(validity, '链接将在 ', leftEl, ' 后失效。');
-      expiryTimer = setTimeout(onExpired, left);
+      expiryTimer = setTimeout(onExpired, Math.max(0, flow.deadline - Date.now()));
     } else {
       mount(validity, '链接过一段时间会失效，失效后重新生成即可。');
     }
@@ -223,7 +252,7 @@ export function openAddAccountDialog(user, onAdded) {
 
   /* ---------- step 1 → 2 (also "重新生成链接" from step 2) ---------- */
   async function generate(btn) {
-    if (busy) return;
+    if (busy || testing) return;
     showError('');
     const body = {};
     if (isAdmin) {
@@ -239,19 +268,18 @@ export function openAddAccountDialog(user, onAdded) {
     }
     // The server wants the key from admins and members alike: a proxy string, or null for an explicit "none".
     if (proxyOn.checked) {
-      const proxy = proxyIn.value.trim();
-      if (!proxyLooksRight(proxy)) {
-        proxyIn.setAttribute('aria-invalid', 'true');
-        if (step === 1) proxyIn.focus();
-        return showError(proxy ? PROXY_BAD : '请填写代理，或选择「不使用代理」。');
+      const entered = readProxy();
+      if (entered.bad) {
+        if (step === 1) pointAt(entered);
+        return showError(entered.bad.message);
       }
-      body.proxy = proxy;
+      body.proxy = entered.proxy;
     } else {
       body.proxy = null;
     }
     const focusNext = await run(btn, async () => {
       try {
-        const start = parseStart(await Api.oauthStart(body));
+        const start = readFlow(await Api.oauthStart(body));
         if (!start) {
           showError('服务返回的授权链接无法使用，请稍后重试；如果一直这样，请联系管理员。');
           return btn;
@@ -265,16 +293,91 @@ export function openAddAccountDialog(user, onAdded) {
         showError(err.message);
         // For an admin a 409 means the chosen template cannot be used (any more): offer the list as it is now.
         if (isAdmin && step === 1 && err.status === 409) loadTemplates();
-        // A 400 here is about what was entered, and with a proxy entered that is the proxy.
-        if (err.status === 400 && step === 1 && proxyOn.checked) {
-          proxyIn.setAttribute('aria-invalid', 'true');
-          return proxyIn;
-        }
+        // Anything else (a proxy that failed the server's own test included) leaves all entries as they are.
         return btn;
       }
-    }, '生成中...');
+    }, body.proxy ? '正在测试代理并生成链接...' : '生成中...'); // with a proxy the server tests it first: most of the wait
     if (focusNext && dlg.open) focusNext.focus();
   }
+
+  /* ---------- the proxy as entered ---------- */
+
+  /** The fields as one proxy string, or what is wrong with them: { proxy } | { bad: { field, message } }. */
+  function readProxy() {
+    const f = { protocol: protoSel.value, host: hostIn.value.trim(), port: portIn.value.trim(), username: userIn.value.trim(), password: passIn.value.trim() };
+    const bad = proxyProblem(f);
+    return bad ? { bad } : { proxy: buildProxy(f) };
+  }
+
+  /** Marks and focuses the field a problem is about (the paste box when nothing has been entered at all). */
+  function pointAt({ bad }) {
+    const el = { host: hostIn, port: portIn, protocol: protoSel }[bad.field] || (pasteIn.value.trim() ? hostIn : pasteIn);
+    if (el !== pasteIn) el.setAttribute('aria-invalid', 'true');
+    el.focus();
+  }
+
+  function setNote(el, text, kind = '') {
+    if (el.textContent !== text) el.textContent = text; // unchanged text is not announced again
+    el.classList.toggle('ok', kind === 'ok');
+    el.classList.toggle('bad', kind === 'bad');
+  }
+
+  /** Any change to the parts: the last test no longer says anything about them. */
+  function partsChanged() {
+    testRun += 1;
+    setNote(testResult, '');
+    proxyFields.forEach((el) => el.removeAttribute('aria-invalid'));
+  }
+
+  pasteIn.addEventListener('input', (e) => {
+    const text = pasteIn.value.trim();
+    // Pasting always fills the parts again, the same text included; typing only when it changes the text.
+    if (text === pasted && e.inputType !== 'insertFromPaste' && e.inputType !== 'insertFromDrop') return;
+    pasted = text;
+    if (!text) return setNote(pasteNote, '');
+    const p = parseProxy(text);
+    if (!p) return setNote(pasteNote, '没认出来，请直接在下面填写', 'bad');
+    if (p.protocol) protoSel.value = p.protocol;
+    hostIn.value = p.host;
+    portIn.value = p.port;
+    userIn.value = p.username;
+    passIn.value = p.password;
+    partsChanged();
+    return setNote(pasteNote, p.protocol ? '已识别' : `${p.scheme ? `不支持 ${p.scheme} 协议` : '没写协议'}，按 ${protoSel.value} 处理，不对请在下面改`, 'ok');
+  });
+  // Editing a part by hand wins over what was pasted; the line about the paste would no longer be true.
+  const partEdited = () => { partsChanged(); setNote(pasteNote, ''); };
+  proxyFields.forEach((el) => el.addEventListener(el === protoSel ? 'change' : 'input', partEdited));
+
+  testBtn.addEventListener('click', async () => {
+    if (busy || testing) return;
+    const entered = readProxy();
+    if (entered.bad) {
+      pointAt(entered);
+      return setNote(testResult, entered.bad.message, 'bad');
+    }
+    const mine = (testRun += 1);
+    const current = () => mine === testRun && dlg.open;
+    testing = true;
+    genBtn.disabled = true; // the server tests again when the link is made; one at a time
+    setNote(testResult, '正在测试，可能要等十几秒…');
+    try {
+      await withBusy(testBtn, async () => {
+        try {
+          const res = await Api.oauthProxyTest(entered.proxy);
+          if (current()) setNote(testResult, describeProxyTest(res), res && res.ok === true ? 'ok' : 'bad');
+        } catch (err) {
+          if (err.status === 401) return close();
+          if (current()) setNote(testResult, `没能完成测试：${err.message}`, 'bad');
+        }
+        return undefined;
+      }, '测试中...');
+    } finally {
+      testing = false;
+      genBtn.disabled = false;
+    }
+    return undefined;
+  });
 
   /* ---------- step 2 → done ---------- */
   async function finish() {
@@ -316,6 +419,7 @@ export function openAddAccountDialog(user, onAdded) {
     }, '添加中...');
     if (account) {
       const label = account.email || account.name;
+      added = true;
       close();
       toast(label ? `已添加账号 ${label}。` : '账号已添加。', 'success');
       onAdded(account);
@@ -328,23 +432,30 @@ export function openAddAccountDialog(user, onAdded) {
     e.preventDefault();
     if (step === 1) generate(genBtn); else finish();
   });
-  regenBtn.addEventListener('click', () => generate(regenBtn));
+  regenBtn.addEventListener('click', () => {
+    if (busy) return;
+    if (blank) {
+      // Picked up from the "待授权" list: this dialog has no template or proxy yet, so a new link starts at step 1.
+      backToStart('要生成新的链接，请先把上面的内容填好。');
+      firstToFill().focus();
+      return;
+    }
+    generate(regenBtn);
+  });
   codeIn.addEventListener('input', () => codeIn.removeAttribute('aria-invalid'));
   templateSel.addEventListener('change', () => { chosen = templateSel.value; templateSel.removeAttribute('aria-invalid'); });
-  proxyIn.addEventListener('input', () => proxyIn.removeAttribute('aria-invalid'));
-  // What was typed stays in the (hidden) field, so switching back to "使用代理" brings it back.
+  // What was entered stays in the (hidden) fields, so switching back to "使用代理" brings it back.
   const syncProxy = () => {
     proxyBox.hidden = !proxyOn.checked;
     proxyOffNote.hidden = proxyOn.checked;
-    if (!proxyOn.checked) proxyIn.removeAttribute('aria-invalid');
   };
   proxyOn.addEventListener('change', syncProxy);
   proxyOff.addEventListener('change', syncProxy);
 
   /** Where the keyboard focus goes on step 1: the first thing still to fill in, else the generate button. */
   function firstToFill() {
-    if (isAdmin && !chosen) return templateSel;
-    if (proxyOn.checked && !proxyIn.value.trim()) return proxyIn;
+    if (isAdmin && !chosen && !templateSel.disabled) return templateSel;
+    if (proxyOn.checked && !hostIn.value.trim()) return pasteIn;
     return genBtn;
   }
 
@@ -416,15 +527,23 @@ export function openAddAccountDialog(user, onAdded) {
   dlg.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
   dlg.addEventListener('close', () => {
     clearFlow();
-    proxyIn.value = ''; // it carries a password: gone with the dialog
+    testRun += 1; // a test still on its way has nothing to report to
+    [pasteIn, hostIn, portIn, userIn, passIn].forEach((el) => { el.value = ''; }); // they carry a password: gone with the dialog
     window.removeEventListener('hashchange', close);
     dlg.remove();
+    onClosed(added);
   });
   // Leaving the page (back button, session expiry) must not leave the dialog on top of another view.
   window.addEventListener('hashchange', close);
 
   document.body.appendChild(dlg);
   dlg.showModal();
-  if (isAdmin) loadTemplates({ opening: true }); else firstToFill().focus();
+  if (resume) {
+    // Straight to the code: whoever comes back here usually has it already.
+    useFlow(resume);
+    showStep(2);
+    codeIn.focus();
+  } else if (isAdmin) loadTemplates({ opening: true });
+  else firstToFill().focus();
   return dlg;
 }

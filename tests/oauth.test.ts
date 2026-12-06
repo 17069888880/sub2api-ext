@@ -801,6 +801,24 @@ test('tokens, the code and the gateway session id never reach the browser, the a
     assert.equal((await post(START, admin, other('unlisted-pw-SECRET'))).status, 502);
     t.gw.failPath = null;
 
+    // The proxy tested by the gateway, on request and before a link: a test that works, and tests
+    // that fail with a message in which the gateway quotes the proxy's credentials.
+    const TEST = '/api/oauth/anthropic/proxy-test';
+    const quoting = (p: Record<string, unknown>) => ({ success: false, message: `proxy ${p.protocol}://${p.username}:${p.password}@${p.host}:${p.port}: connection refused` });
+    assert.equal((await post(TEST, admin, { proxy: PROXY })).body.ok, true, 'a proxy test that works');
+    t.gw.proxyTest = quoting;
+    assert.equal((await post(TEST, admin, { proxy: PROXY })).body.ok, false, 'a test that fails for a proxy the gateway had');
+    assert.equal((await post(TEST, m.cookie, other('tested-pw-SECRET', 'proxy3.example.net'))).body.ok, false, 'a test that fails for a new proxy');
+    assert.equal((await post(START, admin, other('untested-pw-SECRET', 'proxy4.example.net'))).status, 400, 'a start refused over the test');
+    t.gw.proxyTest = null;
+    // What is pending is listed again (with its link), and a link is cancelled.
+    const open = await begin(admin);
+    const listed = await call('GET', '/api/oauth/anthropic/pending', { cookie: admin });
+    assert.deepEqual(listed.body.flows.map((f: { flow_id: string }) => f.flow_id), [open], 'the pending link is listed');
+    await call('GET', '/api/oauth/anthropic/pending', { cookie: m.cookie });
+    assert.equal((await post('/api/oauth/anthropic/cancel', admin, { flow_id: open })).status, 200, 'and cancelled');
+    assert.equal((await post(FINISH, admin, { flow_id: open, code: 'code-SECRET-4' })).status, 400, 'a cancelled link takes no code');
+
     const orphan = await begin();
     t.gw.accounts.shift();
     assert.equal((await post(FINISH, m.cookie, { flow_id: orphan, code: 'code-SECRET-3' })).status, 409);
@@ -826,8 +844,10 @@ test('tokens, the code and the gateway session id never reach the browser, the a
     for (const [where, text] of Object.entries(everything)) {
       for (const secret of secrets) assert.ok(!text.includes(secret), `${secret} found in ${where}`);
     }
-    // What is kept of a proxy: its id on the flow, and where it is (without credentials) in the audit log.
-    assert.ok(flows.some((f) => f.proxy_id === 500), 'the proxy id is on the flow');
+    // What is kept of a proxy: its id on the flow, and where it is (without credentials) on the flow and in the audit log.
+    assert.ok(flows.some((f) => f.proxy_id === 500 && f.proxy_label === 'socks5://proxy.example.net:1080'), 'the proxy id and label are on the flow');
+    assert.ok(['oauth.proxy_test', 'oauth.cancel'].every((action) => audit.includes(action)), 'proxy tests and the cancel are in the audit log');
+    assert.ok(t.gw.calls.some((c) => c.method === 'DELETE'), 'a record made for a failed test was deleted again');
     assert.deepEqual([t.audits('oauth.start')[0].proxy, t.audits('oauth.start')[0].proxy_id], ['socks5://proxy.example.net:1080', 500]);
     assert.ok(t.gw.proxies.some((p) => p.password === 'proxy-pw-SECRET'), 'the gateway did receive the password');
     // Which Claude account a flow was for (oauth_flows.identity) stays in D1 as well.
