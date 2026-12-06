@@ -13,8 +13,10 @@ const listCalls = (gw: FakeGateway) => gw.count(LIST + '?');
 const usageCalls = (gw: FakeGateway) => gw.calls.filter((c) => c.path === USAGE).map((c) => (c.body as { account_ids: number[] }).account_ids);
 const u = (pct: number) => ({ five_hour: { utilization: pct, resets_at: '2026-12-01T05:00:00Z' } });
 const iso = (ms: number) => new Date(ms).toISOString();
-type Row = { id: number; name: string; capacity: { max: number }; usage: { five_hour: { utilization: number } } | null };
+type Row = { id: number; name: string; capacity: { max: number }; usage: { five_hour: { utilization: number } } | null; group_ids: number[] };
 const pct = (a: Row) => a.usage?.five_hour.utilization ?? null;
+const GROUPS = '/api/v1/admin/groups/all';
+const group = (id: number, name: string, platform = 'anthropic') => ({ id, name, platform, status: 'active', description: '' });
 
 // An admin, two accounts with usage, and a clock the test moves by hand.
 async function start(opts: { refreshTimeoutMs?: number } = {}) {
@@ -29,7 +31,8 @@ async function start(opts: { refreshTimeoutMs?: number } = {}) {
     const r = t.sql.prepare('SELECT body, updated_at, refresh_started_at FROM snapshots').get();
     return r ? ({ ...r } as { body: string; updated_at: number; refresh_started_at: number }) : null;
   };
-  const stored = () => JSON.parse(row()!.body) as { accounts: Row[]; updated_at: string; usage_updated_at: string | null };
+  const stored = () =>
+    JSON.parse(row()!.body) as { accounts: Row[]; groups: { id: number; name: string; platform: string }[]; updated_at: string; usage_updated_at: string | null };
   // Reads issued straight at the store all reach D1 before any of them goes on, which HTTP calls
   // (each verifying a session first) cannot guarantee: this is how a true race is staged.
   const background: Promise<unknown>[] = [];
@@ -108,7 +111,7 @@ test('fresh hit: for 30 s both routes answer from the stored row, in any isolate
   s.gw.accounts = [account(1, { name: 'renamed' })]; // not looked at until the row is stale
   const r = await s.get();
   const p = await s.get('/api/admin/accounts');
-  assert.deepEqual(Object.keys(r.body).sort(), ['accounts', 'refreshing', 'updated_at', 'usage_updated_at']);
+  assert.deepEqual(Object.keys(r.body).sort(), ['accounts', 'groups', 'refreshing', 'updated_at', 'usage_updated_at'], 'keys of the answer');
   assert.equal(r.body.refreshing, false);
   assert.equal(p.body.refreshing, false);
   assert.equal(r.body.updated_at, iso(s.clock.now - 29_000));
@@ -383,7 +386,145 @@ test('a member with nothing assigned gets the same shape without gateway or snap
   s.addMember('m@example.com');
   const m = await s.login('m@example.com', 'pw');
   const r = await s.call('GET', '/api/accounts', { cookie: m.cookie });
-  assert.deepEqual(r.body, { accounts: [], updated_at: iso(s.clock.now), usage_updated_at: null, refreshing: false });
+  assert.deepEqual(r.body, { accounts: [], groups: [], updated_at: iso(s.clock.now), usage_updated_at: null, refreshing: false }, 'the same shape, empty');
   assert.equal(s.gw.count('/api/v1/admin/'), 0);
   assert.equal(s.row(), null);
+});
+
+test('groups: stored with the list; a groups call that fails keeps the stored ones and never fails the stage', async () => {
+  const s = await start();
+  s.gw.accounts = [account(1, { group_ids: [3] }), account(2, { group_ids: [4, 3] })];
+  s.gw.groups = [group(3, 'three'), group(4, 'four', 'openai'), group(5, 'empty')];
+  const ids = (rows: Row[]) => rows.map((a) => [a.id, a.group_ids]);
+  const first = await s.get();
+  assert.deepEqual(ids(first.body.accounts), [[1, [3]], [2, [3, 4]]], 'the first answer carries the group ids');
+  assert.deepEqual(first.body.groups, [{ id: 4, name: 'four' }, { id: 3, name: 'three' }], 'and names the groups that occur, by name');
+  await s.settle();
+  const all = [{ id: 3, name: 'three', platform: 'anthropic' }, { id: 4, name: 'four', platform: 'openai' }, { id: 5, name: 'empty', platform: 'anthropic' }];
+  assert.deepEqual(s.stored().groups, all, 'every group is stored, with its platform and nothing else');
+  assert.equal(s.gw.count(GROUPS), 1, 'one groups call per list stage');
+
+  // The groups call fails while the list has changed: the list is taken over, the names stay.
+  s.clock.now += 31_000;
+  s.gw.failGroups = true;
+  s.gw.groups = [group(3, 'renamed')];
+  s.gw.accounts = [account(1, { group_ids: [4] }), account(2, { group_ids: [4, 3] }), account(3, { group_ids: [5] })];
+  await s.get();
+  await s.settle();
+  const kept = await s.get();
+  assert.equal(kept.body.refreshing, false, 'the refresh counted as done');
+  assert.equal(kept.body.updated_at, iso(s.clock.now), 'the list stage wrote its list');
+  assert.deepEqual(ids(kept.body.accounts), [[1, [4]], [2, [3, 4]], [3, [5]]], 'the new list');
+  assert.deepEqual(kept.body.groups, [{ id: 5, name: 'empty' }, { id: 4, name: 'four' }, { id: 3, name: 'three' }], 'the names stored before');
+  assert.deepEqual(s.stored().groups, all, 'stored groups untouched');
+  assert.equal(s.row()!.refresh_started_at, 0, 'no cool-down: nothing the page needs has failed');
+  assert.equal(s.gw.count(GROUPS), 2, 'it was asked for');
+
+  // It answers again: what it says replaces what was stored. A group that is gone leaves its id on the rows, without a name.
+  s.clock.now += 31_000;
+  s.gw.failGroups = false;
+  await s.get();
+  await s.settle();
+  const renamed = await s.get();
+  assert.deepEqual(ids(renamed.body.accounts), [[1, [4]], [2, [3, 4]], [3, [5]]], 'rows unchanged');
+  assert.deepEqual(renamed.body.groups, [{ id: 3, name: 'renamed' }], 'only the group the gateway still has');
+
+  // An empty list is an answer too, not a failure.
+  s.clock.now += 31_000;
+  s.gw.groups = [];
+  await s.get();
+  await s.settle();
+  assert.deepEqual(s.stored().groups, [], 'no groups on the gateway any more');
+  assert.deepEqual((await s.get()).body.groups, [], 'and none in the answer');
+});
+
+test('groups: without any stored, a failing or hanging groups call still gives the list, with no names', async () => {
+  const s = await start({ refreshTimeoutMs: 40 });
+  s.gw.accounts = [account(1, { group_ids: [3] })];
+  s.gw.groups = [group(3, 'three')];
+  s.gw.failGroups = true;
+  const failed = await s.get();
+  assert.deepEqual([failed.status, failed.body.accounts[0].group_ids, failed.body.groups], [200, [3], []], 'first load with a failing groups call');
+  await s.settle();
+  assert.deepEqual(s.stored().groups, [], 'nothing to keep, nothing stored');
+  assert.deepEqual((await s.get()).body.accounts.map(pct), [10], 'usage arrived as usual');
+
+  // A groups call that never answers is given up on at the timeout; the list is stored all the same.
+  const h = await start({ refreshTimeoutMs: 40 });
+  h.gw.accounts = [account(1, { group_ids: [3] })];
+  h.gw.hangPath = GROUPS;
+  const hung = await h.get();
+  assert.deepEqual([hung.status, hung.body.accounts.length, hung.body.groups], [200, 1, []], 'first load with a hanging groups call');
+  await h.settle();
+  assert.equal(h.row()!.updated_at, h.clock.now, 'the list was stored');
+});
+
+test('groups: the gateway\'s list is read leniently, malformed items are skipped', async () => {
+  const s = await start();
+  const client = new GatewayClient(s.env.GATEWAY_BASE_URL, s.env.GATEWAY_ADMIN_KEY, s.gw.fetch);
+  s.gw.groups = [
+    group(5, 'five'),
+    null,
+    'six',
+    [7, 'seven'],
+    { id: 0, name: 'zero' },
+    { id: -1, name: 'negative' },
+    { id: 1.5, name: 'fraction' },
+    { id: '8', name: 'id as text' },
+    { id: 9 },
+    { id: 10, name: 42 },
+    { id: 11, name: '  ' },
+    { id: 5, name: 'five again' },
+    { id: 12, name: 'no platform' },
+    { id: 13, name: 'odd platform', platform: 7 },
+  ];
+  assert.deepEqual(
+    await client.listGroups(),
+    [{ id: 5, name: 'five', platform: 'anthropic' }, { id: 12, name: 'no platform', platform: '' }, { id: 13, name: 'odd platform', platform: '' }],
+    'only items with a positive integer id and a name, each id once',
+  );
+  assert.equal(s.gw.calls.at(-1)!.headers.get('x-api-key'), s.env.GATEWAY_ADMIN_KEY, 'asked for with the admin key');
+
+  // Anything but a list is a failure, like a refusal: the caller keeps what it had.
+  s.gw.groups = { items: [group(5, 'five')] } as never;
+  await assert.rejects(client.listGroups(), /groups\/all: not a list/, 'an answer that is not a list');
+  s.gw.failGroups = true;
+  await assert.rejects(client.listGroups(), /groups\/all: status 503/, 'an error answer');
+});
+
+test('a snapshot stored before accounts carried groups still reads, and the next refresh fills them in', async () => {
+  const s = await warm();
+  // The body as the previous version wrote it: no `groups`, rows without `group_ids`.
+  const now = s.stored();
+  const legacy = { accounts: now.accounts.map(({ group_ids: _, ...a }) => a), updated_at: now.updated_at, usage_updated_at: now.usage_updated_at };
+  s.sql.prepare('UPDATE snapshots SET body = ?').run(JSON.stringify(legacy));
+  assert.ok(!s.row()!.body.includes('group'), 'the stored body knows nothing about groups');
+  const calls = s.gw.calls.length;
+
+  for (const path of ['/api/accounts', '/api/admin/accounts']) {
+    const r = await s.get(path);
+    assert.equal(r.status, 200, `${path} answers from the old body`);
+    assert.deepEqual(r.body.accounts.map((a: Row) => [a.id, a.group_ids]), [[1, []], [2, []]], `${path}: rows read as being in no group`);
+    assert.deepEqual(r.body.groups, [], `${path}: no groups`);
+    assert.equal(r.body.refreshing, false, `${path}: the row is still fresh`);
+  }
+  assert.deepEqual((await s.get()).body.accounts.map(pct), [10, 20], 'the rest of the old rows is as it was');
+  assert.equal(s.gw.calls.length, calls, 'all of it without asking the gateway');
+
+  // Stale: answered from the old body at once, then replaced by a list that has the groups.
+  s.clock.now += 31_000;
+  s.gw.accounts = [account(1, { group_ids: [3] }), account(2)];
+  s.gw.groups = [group(3, 'three')];
+  const open = gate(s.gw, (p) => p === LIST);
+  const stale = await s.get();
+  assert.deepEqual([stale.status, stale.body.refreshing, stale.body.groups], [200, true, []], 'the old body is served while the refresh runs');
+  // Usage arrives first and is written over the old body: that write must cope with it too.
+  await until(() => s.stored().usage_updated_at === iso(s.clock.now));
+  assert.deepEqual(s.stored().groups, [], 'a usage write over the old body stores it in the new form');
+  open();
+  await s.settle();
+  const fresh = await s.get();
+  assert.deepEqual(fresh.body.accounts.map((a: Row) => [a.id, a.group_ids, pct(a)]), [[1, [3], 10], [2, [], 20]], 'group ids arrived, usage was carried over');
+  assert.deepEqual(fresh.body.groups, [{ id: 3, name: 'three' }], 'and so did the names');
+  assert.equal(fresh.body.refreshing, false, 'refresh done');
 });

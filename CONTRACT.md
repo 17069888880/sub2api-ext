@@ -55,7 +55,7 @@ CREATE TABLE audit_log (
 -- migrations/0004_snapshots.sql
 CREATE TABLE snapshots (
   key TEXT PRIMARY KEY,                           -- 'accounts'
-  body TEXT NOT NULL,                             -- JSON { accounts, updated_at, usage_updated_at }, unmasked rows; '' until the first load finishes
+  body TEXT NOT NULL,                             -- JSON { accounts, groups, updated_at, usage_updated_at }, unmasked rows; '' until the first load finishes
   updated_at INTEGER NOT NULL,                    -- ms; when the account list in body was fetched (0 = refresh on the next read)
   refresh_started_at INTEGER NOT NULL DEFAULT 0   -- ms; lease so only one refresh runs at a time
 );
@@ -125,13 +125,13 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 | `POST /api/login` | anyone | `{ email, password, totp_code? }` | `200 { user: User }` + cookie; `401 {error}` bad credentials; `403 {error}` no access; `428 { error, need_totp: true }` when the gateway asks for a 2FA code |
 | `POST /api/logout` | any session | — | `200 { ok: true }`, clears cookie |
 | `GET /api/me` | any session | — | `200 { user: User }`; `401` when not logged in |
-| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
+| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], groups: GroupRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
 | `GET /api/admin/members` | admin | — | `200 { members: Member[] }` |
 | `POST /api/admin/members` | admin | `{ email, note? }` | `200 { member }`; `409` if the email exists |
 | `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding?, can_add_accounts?: boolean, add_template_account_id?: number \| null }` | `200 { member }`; `400` for the permission without a template or a template that is not suitable; `503` when a template has to be checked and no OAuth key is configured |
 | `DELETE /api/admin/members/:id` | admin | — | `200 { ok: true }` |
 | `PUT /api/admin/members/:id/accounts` | admin | `{ account_ids: number[] }` (replaces the whole set) | `200 { member }` |
-| `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
+| `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], groups: GroupRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
 | `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ proxy, template_account_id }`; member: `{ proxy }` (the template comes from the member row; a body value for it is ignored). `proxy` is required: a proxy URL string, or `null` for no proxy | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
 | `POST /api/oauth/anthropic/finish` | the user who started the flow | `{ flow_id, code, name? }` | `200 { account: { id, name, email } }` — name and email masked like every member row; `400` `403` `409` `500` `502` `503`, see below. An error after which the flow cannot be used any more is `{ error, flow_ended: true }` |
 | `GET /api/oauth/anthropic/pending` | any session | — | `200 { flows: PendingFlow[] }`: the caller's own links that can still be finished, newest first |
@@ -141,6 +141,16 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
 the account list was fetched from the gateway, `usage_updated_at` the ISO time usage last arrived (`null` until it
 first does), and `refreshing: true` means a refresh is under way, so asking again in a few seconds may give newer data.
+
+Both also say which gateway groups the accounts are in, so a list can be filtered by group. Every row has
+`group_ids`, and `groups` gives those ids a name:
+
+- `groups` holds only the groups that at least one row **of this answer** is in. A member is therefore never told
+  about a group none of their own accounts belong to; an admin gets the groups that have accounts. A member with
+  no accounts gets `groups: []`.
+- It is sorted by name (plain string order, equal names by id). Group names are not masked.
+- An id in a row's `group_ids` can be missing from `groups`: the gateway has not answered the groups call yet, or
+  the group is newer than the stored list. It has no name then; the row still says it is in that group.
 
 ```ts
 type User = { email: string; role: "admin" | "member"; can_add_accounts: boolean };
@@ -159,8 +169,10 @@ type AccountRow = {
   status_until: string | null;   // ISO time when rate_limited / overloaded / temp_unschedulable ends
   schedulable: boolean;          // display only in v1
   usage: { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; thirty_day?: Window } | null;
+  group_ids: number[];           // gateway groups the account is in: positive integers, each once, ascending; [] for none
 };
-type AdminAccountRow = { id: number; name: string; email: string | null; platform: string; type: string; status: AccountRow["status"] }; // name and email NOT masked (admins are gateway admins)
+type AdminAccountRow = { id: number; name: string; email: string | null; platform: string; type: string; status: AccountRow["status"]; group_ids: number[] }; // name and email NOT masked (admins are gateway admins)
+type GroupRow = { id: number; name: string }; // a gateway group that occurs in the rows of the same answer
 type Member = {
   id: number; email: string; note: string; enabled: boolean; bound: boolean;
   last_login_at: number | null;            // ms
@@ -361,9 +373,10 @@ time; when the exchange does not work out, the other two answers are not waited 
 - **Recording.** For a member the account is linked in `member_accounts` with `source = 'authorized'` and the
   flow becomes `done` with `account_id`, in one transaction; that write is tried up to 3 times. After it,
   nothing fails the request: `oauth.finish` (`flow_id`, `member_id`, `account_id`, `adopted_from_flow` when it
-  applies) is audited, and the account's row is put into the stored account list so the lists show it at
-  once; a failure of either is logged. If the write fails 3 times the answer is the 500 above, `oauth.failed`
-  carries the `account_id`, and the user's next attempt takes the account over.
+  applies) is audited, and the account's row is put into the stored account list (with the template's groups
+  as its `group_ids`) so the lists show it at once; a failure of either is logged. If the write fails 3 times
+  the answer is the 500 above, `oauth.failed` carries the `account_id`, and the user's next attempt takes the
+  account over.
 - `oauth.failed` detail: `flow_id`, `member_id`, `reason`, and where they apply `gateway_status`,
   `gateway_reason` (the gateway's reason code, never its free-text message), `template_account_id`,
   `account_id` (only if the failure came after the account existed).
@@ -450,7 +463,11 @@ Response envelope: `{ code, message, data }`.
 - `GET /api/v1/admin/accounts?page=N&page_size=100` → `data: { items, total, page, page_size, pages }`.
   Never ask for more than 100 per page (a larger value silently becomes 20). Fields per item:
   `id, name, platform, type, concurrency, status, schedulable, rate_limit_reset_at, overload_until,
-  temp_unschedulable_until, credentials.email, extra.email`.
+  temp_unschedulable_until, credentials.email, extra.email, group_ids` (`group_ids: number[]`, left out when the
+  account is in no group; kept as positive integers, each once, ascending).
+- `GET /api/v1/admin/groups/all` → `data: [{ id, name, platform, status, ... }]`: every group. Used: `id`, `name`,
+  `platform`; items without a positive integer `id` or without a name are skipped. Optional: when it fails, the
+  groups stored before are kept (none on a first load), and the account list is not held up.
 - `POST /api/v1/admin/accounts/usage/batch` body `{ "account_ids": [...<=100], "force": false }` →
   `data: { usage: { "<id>": { five_hour, seven_day, seven_day_sonnet, thirty_day, ... } }, errors: { "<id>": msg } }`;
   each window has `utilization`, `resets_at`.
@@ -460,6 +477,8 @@ Response envelope: `{ code, message, data }`.
 
 Scoped key permissions (one rule covering all accounts: every account type, `all_groups` + `include_ungrouped`):
 `accounts.read`, `accounts.identity.read`, `accounts.usage.read`; global: `ops.read`.
+Which permission a scoped key needs for `groups/all` has not been checked (production uses one full-access key);
+a key that may not read it only means that the lists carry group ids without names.
 
 ### For adding an account by OAuth (header `x-api-key`, 25 s timeout)
 
@@ -516,8 +535,15 @@ snapshot exists, and many viewers do not multiply gateway calls (gateway limit: 
   takes it and refreshes in the background (`ctx.waitUntil`).
 - No row yet: the request takes the lease, waits for the account list and answers with it (usage `null`,
   `refreshing: true`); usage follows in the background. If the list cannot be fetched the answer is `502`.
-- A refresh has two stages that each write the row by themselves: the list (accounts + concurrency, usage carried
-  over by account id) and usage. Accounts in a failed usage chunk keep the usage they had; a failed list stage
+- A refresh has two stages that each write the row by themselves: the list (accounts + concurrency + groups, usage
+  carried over by account id) and usage. Accounts in a failed usage chunk keep the usage they had; a failed list stage
   leaves the list as it was. Gateway calls of a refresh get 20 s each (login calls keep 10 s).
+- The row holds `groups: { id, name, platform }[]` next to `accounts`: every group the gateway listed, whether an
+  account is in it or not (which of them an answer names is decided per answer, see the HTTP API). The three calls
+  of the list stage run together. Groups never fail the stage: when that call fails or times out, the stage stores
+  its list with the groups the row already had (`[]` when it had none); an empty list from the gateway is an
+  answer and replaces them.
+- A row stored before groups existed has no `groups` and no `group_ids` on its accounts. It is read as
+  `groups: []` and every account as `group_ids: []`, until the next list stage replaces it.
 - The lease (`refresh_started_at`) lasts 45 s, is released when the refresh ends, and is checked on every write, so
   a refresh that outlived it cannot overwrite its successor.

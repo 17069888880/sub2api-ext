@@ -19,6 +19,7 @@ export type GatewayAccount = {
   concurrency?: number;
   status?: string;
   schedulable?: boolean;
+  group_ids?: number[] | null; // left out for an account in no group
   rate_limit_reset_at?: string | null;
   overload_until?: string | null;
   temp_unschedulable_until?: string | null;
@@ -241,6 +242,22 @@ export class GatewayClient {
     } catch {
       return null;
     }
+  }
+
+  // Every group of the gateway, to give the ids in an account's `group_ids` a name. Items without
+  // a usable id or name are skipped. Throws when the call fails: the caller decides what an
+  // answer without groups means (an empty list is an answer: the gateway has no groups).
+  async listGroups(): Promise<{ id: number; name: string; platform: string }[]> {
+    const path = '/api/v1/admin/groups/all';
+    const data = await this.admin<unknown>(path);
+    if (!Array.isArray(data)) throw new GatewayError(`${path}: not a list`);
+    const out = new Map<number, { id: number; name: string; platform: string }>();
+    for (const g of data) {
+      if (!g || typeof g !== 'object' || !Number.isSafeInteger(g.id) || g.id <= 0) continue;
+      if (typeof g.name !== 'string' || !g.name.trim() || out.has(g.id)) continue;
+      out.set(g.id, { id: g.id, name: g.name, platform: typeof g.platform === 'string' ? g.platform : '' });
+    }
+    return [...out.values()];
   }
 
   // The calls below repeat what the gateway's own admin UI does to add an Anthropic account by

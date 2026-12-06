@@ -18,10 +18,15 @@ export type MergedAccount = {
   status_until: string | null;
   schedulable: boolean;
   usage: Usage | null;
+  group_ids: number[]; // the gateway groups the account is in: positive integers, each once, ascending
 };
 
 export type AccountRow = MergedAccount;
-export type AdminAccountRow = Pick<MergedAccount, 'id' | 'name' | 'email' | 'platform' | 'type' | 'status'>;
+export type AdminAccountRow = Pick<MergedAccount, 'id' | 'name' | 'email' | 'platform' | 'type' | 'status' | 'group_ids'>;
+
+// A gateway group as the snapshot keeps it, and as an answer names it (the browser needs no platform).
+export type Group = { id: number; name: string; platform: string };
+export type GroupRow = Pick<Group, 'id' | 'name'>;
 
 // Grapheme clusters, so an emoji or accented letter counts as one character and is never split.
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -80,6 +85,25 @@ export function pickUsage(u: GatewayUsage | undefined): Usage | null {
   return Object.keys(out).length ? out : null;
 }
 
+// The gateway leaves `group_ids` out for an account in no group, and what it sends is not
+// trusted to be clean. Rows always carry a list a filter can rely on.
+export function normalizeGroupIds(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const ids = raw.filter((x): x is number => Number.isSafeInteger(x) && x > 0);
+  return [...new Set(ids)].sort((a, b) => a - b);
+}
+
+// The groups an answer names: only those at least one of its rows is in, so a member never
+// learns of a group none of their accounts belong to. By name, as the filter lists them; plain
+// string order (then id), which does not depend on the locale data of the runtime.
+export function groupsOf(rows: Pick<MergedAccount, 'group_ids'>[], groups: Group[]): GroupRow[] {
+  const used = new Set(rows.flatMap((a) => a.group_ids));
+  return groups
+    .filter((g) => used.has(g.id))
+    .map((g) => ({ id: g.id, name: g.name }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id));
+}
+
 export function mergeAccount(
   a: GatewayAccount,
   usage: GatewayUsage | undefined,
@@ -99,6 +123,7 @@ export function mergeAccount(
     status_until: until,
     schedulable: a.schedulable !== false,
     usage: pickUsage(usage),
+    group_ids: normalizeGroupIds(a.group_ids),
   };
 }
 
@@ -117,8 +142,10 @@ export const toAdminRow = (a: MergedAccount): AdminAccountRow => ({
   platform: a.platform,
   type: a.type,
   status: a.status,
+  group_ids: a.group_ids,
 });
 
 // What the D1 snapshot stores (see snapshot.ts). updated_at: when the list was fetched;
-// usage_updated_at: when usage last arrived, null until it first does.
-export type Snapshot = { accounts: MergedAccount[]; updated_at: string; usage_updated_at: string | null };
+// usage_updated_at: when usage last arrived, null until it first does. groups: every group the
+// gateway had when it was last asked successfully, whether an account is in it or not.
+export type Snapshot = { accounts: MergedAccount[]; groups: Group[]; updated_at: string; usage_updated_at: string | null };
