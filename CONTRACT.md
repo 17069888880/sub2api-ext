@@ -4,8 +4,9 @@ A separate admin panel for the sub2api gateway, hosted as one Cloudflare Worker 
 It reuses gateway logins and reads gateway data through the gateway's HTTP admin API with a scoped admin
 API key. It never reads the gateway's database. Its own data lives in D1 (`DB`).
 
-The one thing it writes to the gateway is an Anthropic account added by OAuth (see "Adding an account by
-OAuth"), through the same endpoints the gateway's own admin UI uses and with a second key.
+What it writes to the gateway is an Anthropic account added by OAuth, and before that the proxy this account
+is to use when the gateway does not have that proxy yet (see "Adding an account by OAuth"), through the same
+endpoints the gateway's own admin UI uses and with a second key.
 
 ## Roles
 
@@ -122,7 +123,7 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 | `DELETE /api/admin/members/:id` | admin | — | `200 { ok: true }` |
 | `PUT /api/admin/members/:id/accounts` | admin | `{ account_ids: number[] }` (replaces the whole set) | `200 { member }` |
 | `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
-| `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ template_account_id }` (required); member: `{}` (the template comes from the member row; a body value is ignored) | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
+| `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ proxy, template_account_id }`; member: `{ proxy }` (the template comes from the member row; a body value for it is ignored). `proxy` is required: a proxy URL string, or `null` for no proxy | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
 | `POST /api/oauth/anthropic/finish` | the user who started the flow | `{ flow_id, code, name? }` | `200 { account: { id, name, email } }` — name and email masked like every member row; `400` `403` `409` `500` `502` `503`, see below. An error after which the flow cannot be used any more is `{ error, flow_ended: true }` |
 
 Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
@@ -376,7 +377,15 @@ Response envelope: `{ code, message, reason?, data }`; HTTP 200 with `code === 0
 
 - `GET /api/v1/admin/accounts/:id` → `data: { id, name, platform, type, credentials, extra, proxy_id,
   concurrency, priority, rate_multiplier, load_factor?, group_ids? }` (the template; secret values in
-  `credentials` are already removed by the gateway). HTTP 404 means it does not exist.
+  `credentials` are already removed by the gateway). HTTP 404 means it does not exist. Its `proxy_id` is not used.
+- `GET /api/v1/admin/proxies/all` → `data: [{ id, name, protocol, host, port, username, password, status }]`:
+  every proxy, passwords included. Read at `start` when a proxy was named, to find an identical one; the
+  passwords are compared and go nowhere else.
+- `POST /api/v1/admin/proxies` with header `Idempotency-Key: <uuid>`, body
+  `{ name, protocol, host, port, username, password }` (`host` of an IPv6 proxy without brackets; `username`
+  and `password` are `""` without credentials) → `data: { id, ... }`. Called only when no identical proxy
+  exists. A 4xx answer is taken as "the gateway does not accept this proxy" (400 to the user); a 5xx or no
+  answer fails the start (502). It is not repeated.
 - `POST /api/v1/admin/accounts/generate-auth-url` body `{ "proxy_id"?: number }` → `data: { auth_url, session_id }`.
   The gateway keeps the session for 30 minutes.
 - `POST /api/v1/admin/accounts/exchange-code` body `{ session_id, code, "proxy_id"?: number }` →
