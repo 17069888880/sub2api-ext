@@ -244,8 +244,16 @@ dialog::backdrop { background: rgba(0, 0, 0, .38); -webkit-backdrop-filter: blur
 }
 
 /* ---- overflow menu ---- */
-.menu { position: fixed; z-index: 300; display: grid; min-width: 172px; padding: 6px; border: 1px solid var(--hairline); border-radius: 14px; background: color-mix(in srgb, var(--surface) 90%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: var(--float-shadow); animation: fade .15s ease-out; }
-.menu-item { display: flex; align-items: center; min-height: 40px; padding: 0 12px; border: 0; border-radius: 9px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.menu { position: fixed; z-index: 300; display: flex; flex-direction: column; min-width: 172px; max-width: min(320px, calc(100vw - 16px)); max-height: min(432px, calc(100dvh - 24px)); padding: 6px; border: 1px solid var(--hairline); border-radius: 14px; background: color-mix(in srgb, var(--surface) 90%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: var(--float-shadow); animation: fade .15s ease-out; }
+.menu-list { display: grid; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.menu-search { flex: none; padding: 2px 2px 8px; }
+.menu.with-search .menu-list { max-height: 340px; } /* eight and a half entries: the cut one shows there is more to scroll to */
+.menu-none { padding: 12px; color: var(--text-2); font-size: 13px; }
+.menu-tick { flex: none; width: 18px; height: 20px; }
+.menu-tick .icon { width: 18px; height: 20px; }
+.menu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-count { flex: none; color: var(--text-2); font-size: 12px; }
+.menu-item { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; border: 0; border-radius: 9px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .menu-item:hover { background: var(--fill); }
 .menu-item:focus-visible { background: var(--fill); outline-offset: -2px; }
 .menu-item.danger { color: var(--crit-text); }
@@ -335,6 +343,20 @@ dialog::backdrop { background: rgba(0, 0, 0, .38); -webkit-backdrop-filter: blur
 @media (prefers-color-scheme: dark) { .filters { --fill: #1c1c1e; --fill-hover: #262628; } }
 .filters-group { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .filters-group .seg { display: flex; }
+/* the group filter: segments while the groups are few, one dropdown that shows the choice once they are many */
+.group-menu { display: none; justify-content: space-between; max-width: 280px; padding: 0 12px 0 14px; border-radius: 11px; font-size: 13px; }
+.group-menu-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.group-menu .icon { width: 16px; height: 16px; color: var(--text-2f); }
+.filters-group.many .seg { display: none; }
+.filters-group.many .group-menu { display: inline-flex; }
+/* the eye: beside the search field where the list is cards, in the 名称 header where it is a table */
+.eye[aria-pressed="true"] { color: var(--accent-text); }
+.eye-bar { display: none; border-radius: 11px; }
+.eye-head { width: 28px; min-height: 28px; margin: -7px 0 -7px 4px; background: none; color: var(--text-2); vertical-align: middle; }
+.eye-head::after { content: ""; position: absolute; inset: -6px; } /* a 40 px target around the small icon */
+.eye-head:hover { background: var(--fill); }
+.eye-head .icon { width: 18px; height: 18px; }
+.acct-head .c-name { display: flex; align-items: center; }
 .search-wrap { position: relative; display: flex; align-items: center; flex: 1 1 200px; max-width: 300px; }
 .search-wrap .icon { position: absolute; left: 10px; width: 18px; height: 18px; color: var(--text-2f); pointer-events: none; }
 .search { padding-left: 36px; border-radius: 11px; }
@@ -347,6 +369,11 @@ dialog::backdrop { background: rgba(0, 0, 0, .38); -webkit-backdrop-filter: blur
   .search-wrap { flex: 1 1 96px; max-width: none; min-width: 0; }
   .filters-end { flex-basis: 100%; justify-content: space-between; }
   .filters:not(.active) .filters-end { display: none; } /* the overview already gives the total; keep the pinned bar to two rows */
+  /* four groups no longer fit as segments here: the dropdown, sharing a row with the status control */
+  .filters-group.some .seg { display: none; }
+  .filters-group.some .group-menu { display: inline-flex; }
+  .filters-group.some, .filters-group.many { flex: 1 1 110px; }
+  .filters-group .group-menu { width: 100%; max-width: none; }
 }
 
 /* ---- the list: a table of rows on a wide screen, cards below that ---- */
@@ -401,6 +428,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .38); -webkit-backdrop-filter: blur
 .thin > span { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
 
 @media (max-width: 1239px) {
+  .eye-bar { display: inline-flex; }
   /* each account a card: who and how it is doing on top, the meters, the rest behind "详情" */
   .table { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr)); gap: 12px; padding: 0; background: none; }
   .acct-head { display: none; }
@@ -420,9 +448,11 @@ dialog::backdrop { background: rgba(0, 0, 0, .38); -webkit-backdrop-filter: blur
   .cap { flex-direction: row; align-items: center; gap: 10px; }
   .acct.skeleton .acct-extra { display: none; }
 }
+@media (max-width: 400px) { .filters > .seg .seg-text { padding: 0 8px; } } /* room for the search field beside it */
 @media (max-width: 480px) {
   /* the reset time moves under its bar, so the bar and the figure keep their places on a narrow card */
-  .meter { grid-template-columns: 66px 138px 38px minmax(0, 1fr); grid-template-areas: "label bar fig flag" ". reset reset reset"; row-gap: 1px; }
+  .meter { grid-template-columns: 66px 138px 38px minmax(0, 1fr); grid-template-areas: "label bar fig flag" ". reset reset reset"; row-gap: 1px; column-gap: 6px; }
+  .flag { padding: 0; background: none; } /* dot and word only: the pill would not fit beside the figure on a 360 px screen */
   .meters { gap: 9px; }
 }
 

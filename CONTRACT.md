@@ -125,7 +125,7 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 | `POST /api/login` | anyone | `{ email, password, totp_code? }` | `200 { user: User }` + cookie; `401 {error}` bad credentials; `403 {error}` no access; `428 { error, need_totp: true }` when the gateway asks for a 2FA code |
 | `POST /api/logout` | any session | — | `200 { ok: true }`, clears cookie |
 | `GET /api/me` | any session | — | `200 { user: User }`; `401` when not logged in |
-| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], groups: GroupRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
+| `GET /api/accounts` | member, admin | `?reveal=1` (optional; honoured for an admin only: rows then carry name and email in full; ignored for a member) | `200 { accounts: AccountRow[], groups: GroupRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
 | `GET /api/admin/members` | admin | — | `200 { members: Member[] }` |
 | `POST /api/admin/members` | admin | `{ email, note? }` | `200 { member }`; `409` if the email exists |
 | `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding?, can_add_accounts?: boolean, add_template_account_id?: number \| null }` | `200 { member }`; `400` for the permission without a template or a template that is not suitable; `503` when a template has to be checked and no OAuth key is configured |
@@ -161,14 +161,14 @@ type AccountRow = {
   id: number;
   origin: "assigned" | "authorized"; // "authorized": the member added it themselves. Always "assigned" in an admin's list
   name: string;            // masked: first 2 characters kept, the rest replaced by "*" (same length)
-  email: string | null;    // masked: local part keeps first 2 chars + "***", domain kept: "ab***@gmail.com"
+  email: string | null;    // masked: local part keeps first 2 chars + "***"; of the domain only the first character and the last label stay: "ab***@g***.com"
   platform: string;        // e.g. "anthropic", "openai", "gemini"
   type: string;            // e.g. "oauth", "apikey"
   capacity: { current: number | null; max: number };  // current in-flight requests / concurrency limit; current null when unavailable
   status: "active" | "error" | "rate_limited" | "overloaded" | "paused" | "temp_unschedulable" | "disabled";
   status_until: string | null;   // ISO time when rate_limited / overloaded / temp_unschedulable ends
   schedulable: boolean;          // display only in v1
-  usage: { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; thirty_day?: Window } | null;
+  usage: { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; seven_day_fable?: Window; thirty_day?: Window } | null; // seven_day_fable: the Fable model's own 7-day window
   group_ids: number[];           // gateway groups the account is in: positive integers, each once, ascending; [] for none
 };
 type AdminAccountRow = { id: number; name: string; email: string | null; platform: string; type: string; status: AccountRow["status"]; group_ids: number[] }; // name and email NOT masked (admins are gateway admins)
@@ -469,7 +469,7 @@ Response envelope: `{ code, message, data }`.
   `platform`; items without a positive integer `id` or without a name are skipped. Optional: when it fails, the
   groups stored before are kept (none on a first load), and the account list is not held up.
 - `POST /api/v1/admin/accounts/usage/batch` body `{ "account_ids": [...<=100], "force": false }` →
-  `data: { usage: { "<id>": { five_hour, seven_day, seven_day_sonnet, thirty_day, ... } }, errors: { "<id>": msg } }`;
+  `data: { usage: { "<id>": { five_hour, seven_day, seven_day_sonnet, seven_day_fable, thirty_day, ... } }, errors: { "<id>": msg } }`;
   each window has `utilization`, `resets_at`.
 - `GET /api/v1/admin/ops/concurrency` (global permission `ops.read`) → per-account `current_in_use`, `max_capacity`.
   Optional: when it fails, report `capacity.current = null`.

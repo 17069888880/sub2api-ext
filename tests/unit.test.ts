@@ -17,13 +17,15 @@ test('maskName keeps two characters and hides short names', () => {
 });
 
 test('maskEmail handles normal, short, missing and malformed emails', () => {
-  assert.equal(maskEmail('abcdef@gmail.com'), 'ab***@gmail.com');
-  assert.equal(maskEmail('ab@gmail.com'), 'a***@gmail.com');
-  assert.equal(maskEmail('a@gmail.com'), '***@gmail.com');
-  assert.equal(maskEmail('@gmail.com'), '***@gmail.com');
+  assert.equal(maskEmail('abcdef@gmail.com'), 'ab***@g***.com');
+  assert.equal(maskEmail('ab@gmail.com'), 'a***@g***.com');
+  assert.equal(maskEmail('a@gmail.com'), '***@g***.com');
+  assert.equal(maskEmail('@gmail.com'), '***@g***.com');
   assert.equal(maskEmail('noatsign'), 'no***');
-  assert.equal(maskEmail('名字很长@例子.cn'), '名字***@例子.cn');
-  assert.equal(maskEmail('weird@name@x.com'), 'we***@x.com');
+  assert.equal(maskEmail('名字很长@例子.cn'), '名字***@例***.cn');
+  assert.equal(maskEmail('someone@mail.corp.example.co.uk'), 'so***@m***.uk', 'only the first character and the last label of the domain stay');
+  assert.equal(maskEmail('someone@intranet'), 'so***@i***', 'a domain without a dot');
+  assert.equal(maskEmail('weird@name@x.com'), 'we***@x***.com');
   assert.equal(maskEmail(''), null);
   assert.equal(maskEmail('   '), null);
   assert.equal(maskEmail(null), null);

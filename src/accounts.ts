@@ -4,7 +4,7 @@ import type { GatewayAccount, GatewayUsage } from './gateway.ts';
 
 export type Status = 'active' | 'error' | 'rate_limited' | 'overloaded' | 'paused' | 'temp_unschedulable' | 'disabled';
 export type Window = { utilization: number | null; resets_at: string | null };
-export type Usage = { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; thirty_day?: Window };
+export type Usage = { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; seven_day_fable?: Window; thirty_day?: Window };
 
 // Unmasked merged row. It stays on the server (Worker memory and the D1 snapshot); the browser only gets masked rows.
 export type MergedAccount = {
@@ -40,7 +40,7 @@ export function maskName(name: string): string {
   return c.slice(0, Math.max(0, keep)).join('') + '*'.repeat(c.length - Math.max(0, keep));
 }
 
-// "ab***@gmail.com". The "***" is fixed so the local part's length is hidden; a local part of
+// "ab***@g***.com". The "***" is fixed so the local part's length is hidden; a local part of
 // 1-2 characters keeps only its first character so it is never shown in full.
 export function maskEmail(email: string | null | undefined): string | null {
   const e = (email ?? '').trim();
@@ -50,7 +50,19 @@ export function maskEmail(email: string | null | undefined): string | null {
   const domain = at >= 0 ? e.slice(at) : '';
   const c = chars(local);
   const keep = c.length > 2 ? 2 : Math.max(0, c.length - 1);
-  return c.slice(0, keep).join('') + '***' + domain;
+  return c.slice(0, keep).join('') + '***' + maskDomain(domain);
+}
+
+// "@gmail.com" becomes "@g***.com": the first character of the name and the last label stay, so
+// a row is still recognisable to its owner without giving the provider or company away in full.
+// A domain without a dot keeps only its first character.
+function maskDomain(domain: string): string {
+  if (!domain) return '';
+  const host = domain.slice(1);
+  const dot = host.lastIndexOf('.');
+  const name = dot > 0 ? host.slice(0, dot) : host;
+  const tail = dot > 0 ? host.slice(dot) : '';
+  return '@' + chars(name).slice(0, 1).join('') + '***' + tail;
 }
 
 function future(ts: string | null | undefined, now: number): boolean {
@@ -69,7 +81,8 @@ export function deriveStatus(a: GatewayAccount, now: number): { status: Status; 
   return { status: 'active', until: null };
 }
 
-const WINDOWS = ['five_hour', 'seven_day', 'seven_day_sonnet', 'thirty_day'] as const;
+// The windows passed on, in display order. seven_day_fable is the Fable model's own 7-day window.
+const WINDOWS = ['five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_fable', 'thirty_day'] as const;
 
 export function pickUsage(u: GatewayUsage | undefined): Usage | null {
   if (!u) return null;
@@ -135,6 +148,8 @@ export function settled(a: MergedAccount, now: number): MergedAccount {
 }
 
 export const toMemberRow = (a: MergedAccount): AccountRow => ({ ...a, name: maskName(a.name), email: maskEmail(a.email) });
+// The same row with name and email in full: for an admin who switched masking off (see GET /api/accounts).
+export const toRevealedRow = (a: MergedAccount): AccountRow => ({ ...a });
 export const toAdminRow = (a: MergedAccount): AdminAccountRow => ({
   id: a.id,
   name: a.name,
