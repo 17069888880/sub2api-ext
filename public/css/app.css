@@ -344,3 +344,34 @@ select.tpl-select { width: 200px; min-height: 32px; font-size: 13px; }
 .choice-opts input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
 .choice .field { margin-bottom: 0; }
 .caution { padding: 8px 10px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+
+/* accounts: started authorizations ("待授权") shown above the accounts */
+.st-pending { background: var(--warn-bg); color: var(--warn); }
+table.data tr.pending-row td { background: var(--surface-2); }
+.pending-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
+.pending-info .row-actions { margin-left: auto; }
+@media (max-width: 760px) {
+  table.data.stack tr.pending-row { background: var(--surface-2); }
+  table.data.stack td.td-wide { grid-template-columns: 1fr; }
+  table.data.stack td.td-wide::before { display: none; }
+  .pending-info .row-actions { margin-left: 0; width: 100%; }
+}
+
+/* add-account dialog: pasted proxy, its parts, the test */
+textarea.input { display: block; min-height: 58px; padding: 8px 10px; line-height: 1.45; resize: vertical; }
+.paste-note { min-height: 18px; margin: 4px 0 8px; }
+.paste-note.ok, .proxy-result.ok { color: var(--ok); }
+.paste-note.bad { color: var(--warn); }
+.proxy-parts { display: grid; gap: 8px 10px; margin-bottom: 8px; }
+.proxy-parts.a { grid-template-columns: 112px minmax(0, 1fr) 88px; }
+.proxy-parts.b { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.proxy-parts .field { margin: 0; min-width: 0; }
+.proxy-test { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 8px; }
+.proxy-result { font-size: 13px; color: var(--muted); word-break: break-word; }
+.proxy-result.bad { color: var(--danger); }
+.step-note { margin-bottom: 14px; }
+@media (max-width: 480px) {
+  .proxy-parts.a { grid-template-columns: minmax(0, 1fr) 88px; }
+  .proxy-parts.a .p-protocol { grid-column: 1 / -1; }
+}
+.link-valid + .step-note { margin-top: -8px; }

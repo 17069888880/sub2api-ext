@@ -5,8 +5,9 @@ It reuses gateway logins and reads gateway data through the gateway's HTTP admin
 API key. It never reads the gateway's database. Its own data lives in D1 (`DB`).
 
 What it writes to the gateway is an Anthropic account added by OAuth, and before that the proxy this account
-is to use when the gateway does not have that proxy yet (see "Adding an account by OAuth"), through the same
-endpoints the gateway's own admin UI uses and with a second key.
+is to use when the gateway does not have that proxy yet; it has the gateway test that proxy, and deletes a
+proxy record it has just created when the test fails (see "Adding an account by OAuth"). All of it goes
+through the same endpoints the gateway's own admin UI uses, with a second key.
 
 ## Roles
 
@@ -48,7 +49,7 @@ CREATE TABLE audit_log (
   at INTEGER NOT NULL,
   actor_email TEXT NOT NULL,
   action TEXT NOT NULL,                        -- login, login.denied, member.create, member.update, member.delete, accounts.assign,
-                                               -- oauth.start, oauth.finish, oauth.failed
+                                               -- oauth.start, oauth.finish, oauth.failed, oauth.cancel, oauth.proxy_test
   detail TEXT NOT NULL DEFAULT ''
 );
 -- migrations/0004_snapshots.sql
@@ -74,7 +75,7 @@ CREATE TABLE oauth_flows (
   gateway_session_id TEXT NOT NULL,    -- never leaves the Worker; '' while the link is still being made (a reserved slot)
   template_account_id INTEGER NOT NULL,
   proxy_id INTEGER,                    -- the gateway's id of the proxy named at start; NULL for no proxy (the comment in the migration predates this)
-  state TEXT NOT NULL DEFAULT 'pending',   -- pending | exchanging | done | failed
+  state TEXT NOT NULL DEFAULT 'pending',   -- pending | exchanging | done | failed | canceled
   account_id INTEGER,                  -- set when done; on a failed flow: its account was taken over by a later flow
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,         -- created_at + 25 minutes (inside the gateway's 30)
@@ -90,6 +91,14 @@ CREATE TABLE oauth_start_attempts (    -- every start that went as far as asking
   at INTEGER NOT NULL
 );
 CREATE INDEX idx_oauth_start_attempts_uid_at ON oauth_start_attempts (uid, at);
+```
+
+Added by `migrations/0006_oauth_pending.sql`, so that a started flow can be shown again after a page reload
+(`oauth_flows.state` also gains the value `canceled`; `oauth_start_attempts` now also holds proxy tests):
+
+```sql
+ALTER TABLE oauth_flows ADD COLUMN auth_url TEXT;      -- the link, so a pending flow can be shown again
+ALTER TABLE oauth_flows ADD COLUMN proxy_label TEXT;   -- '<protocol>://<host>:<port>' without credentials; NULL = no proxy
 ```
 
 `member_accounts.source` is `authorized` for an account the member added themselves and `assigned` for one an
@@ -125,6 +134,9 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 | `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
 | `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ proxy, template_account_id }`; member: `{ proxy }` (the template comes from the member row; a body value for it is ignored). `proxy` is required: a proxy URL string, or `null` for no proxy | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
 | `POST /api/oauth/anthropic/finish` | the user who started the flow | `{ flow_id, code, name? }` | `200 { account: { id, name, email } }` — name and email masked like every member row; `400` `403` `409` `500` `502` `503`, see below. An error after which the flow cannot be used any more is `{ error, flow_ended: true }` |
+| `GET /api/oauth/anthropic/pending` | any session | — | `200 { flows: PendingFlow[] }`: the caller's own links that can still be finished, newest first |
+| `POST /api/oauth/anthropic/cancel` | the user who started the flow | `{ flow_id }` | `200 { ok: true }`; `400 { error, flow_ended: true }` when it is not the caller's pending flow |
+| `POST /api/oauth/anthropic/proxy-test` | users who may add accounts | `{ proxy }` (a proxy URL string) | `200 ProxyTestResult`; `400` `403` `429` `502` `503`, see below |
 
 Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
 the account list was fetched from the gateway, `usage_updated_at` the ISO time usage last arrived (`null` until it
@@ -156,6 +168,18 @@ type Member = {
   can_add_accounts: boolean;               // may add Anthropic accounts by OAuth
   add_template_account_id: number | null;  // gateway account whose settings a new account copies
   authorized_account_ids: number[];        // the subset of account_ids the member added themselves
+};
+type PendingFlow = {
+  flow_id: string;
+  auth_url: string;        // the link start returned
+  expires_at: number;      // ms
+  created_at: number;      // ms
+  proxy: string | null;    // "<protocol>://<host>:<port>" without credentials; null = no proxy
+};
+type ProxyTestResult = {
+  ok: boolean;
+  latency_ms?: number; ip?: string; country?: string; region?: string; city?: string;  // only when ok, each only when the gateway reports it
+  reason?: string;         // only when not ok: 连接超时 | 连接被拒绝 | 用户名或密码不对 | 主机名解析失败 | 代理不可用
 };
 ```
 
@@ -206,9 +230,15 @@ explicitly that there is none:
   port, user name and password is used again; otherwise a proxy named `ext-<host>:<port>` (cut to 64
   characters) is created there. This happens after the limits and the template have been checked, so a start
   that is refused creates no proxy.
-- Only the gateway's id of the proxy is kept (`oauth_flows.proxy_id`, `NULL` for none). It is sent in all three
-  gateway calls of the flow (generate-auth-url, exchange-code, create), and left out of all three for none.
-- The proxy string and its password are never written to D1, logged or returned.
+- **No link for a proxy that does not work.** Before the link is asked for, the gateway tests the proxy
+  (its own proxy test). When the test fails, `start` is refused, the slot is given back, and a proxy record
+  this very request created is deleted again; a record that was there before is left alone, and so is one that
+  another start, link or finish of this panel counts on by then. `proxy: null` is not tested.
+- Only the gateway's id of the proxy and its label `<protocol>://<host>:<port>` are kept
+  (`oauth_flows.proxy_id` and `proxy_label`, `NULL` for none). The id is sent in all three gateway calls of the
+  flow (generate-auth-url, exchange-code, create), and left out of all three for none.
+- The proxy string and its password are never written to D1, logged or returned. What the gateway says about
+  a failed test may quote them, so it is never passed on either (see `proxy-test`).
 
 ### `POST /api/oauth/anthropic/start`
 
@@ -224,10 +254,11 @@ Body: `{ proxy, template_account_id }` from an admin, `{ proxy }` from a member 
 | 400 | the proxy's host is obviously internal | 代理地址不能是本机或内网地址。 |
 | 400 | admin: `template_account_id` missing (请先选择参照账号) or not a positive integer (账号 ID 无效) | |
 | 409 | member: already has 50 accounts with source `authorized` | 每个成员最多添加 50 个账号，如需更多请联系管理员。 |
-| 429 | this gateway user, in the last hour, already has 10 links issued, or already made 30 attempts | 生成授权链接的次数过多，请 1 小时后再试。 |
+| 429 | this gateway user, in the last hour, already has 10 links issued, or already made 60 attempts (starts and proxy tests together) | 生成授权链接的次数过多，请 1 小时后再试。 |
 | 409 | the template does not exist, is not `anthropic` / `oauth`, or is in no group | member: 参照账号已不可用，请联系管理员重新设置。 admin: 参照账号已不可用，请换一个参照账号。 |
 | 400 | the gateway answers the creation of the proxy with a 4xx | 代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。 |
-| 502 | the gateway cannot be reached or answers with an error (template, proxy list, proxy creation, link), or its link is not an `https:` URL | 暂时无法生成授权链接，请稍后重试。 |
+| 400 | the gateway's test of the proxy fails | 代理测试未通过：`<reason>`。请检查代理后再试。 (`<reason>` as in `ProxyTestResult`) |
+| 502 | the gateway cannot be reached or answers with an error (template, proxy list, proxy creation, proxy test, link), or its link is not an `https:` URL | 暂时无法生成授权链接，请稍后重试。 |
 
 Two limits per gateway user per rolling hour, both counted in D1 in one transaction with the inserts they
 count, so parallel requests cannot exceed them:
@@ -235,12 +266,14 @@ count, so parallel requests cannot exceed them:
 - **10 links.** A slot (an `oauth_flows` row without a gateway session) is taken before the gateway is called
   and given back when no link comes out, so only issued links count. A slot whose start never came back is
   dropped after 2 minutes; a link that arrives for a slot that is gone is not handed out (502).
-- **30 attempts** (`oauth_start_attempts`): every start that got this far, whether it ended in a link or in the
-  409 / 502 above. A start refused with 429 is not counted, so asking again does not prolong the wait.
+- **60 attempts** (`oauth_start_attempts`), shared by starts and proxy tests: every start that got this far,
+  whether it ended in a link or in a 400 / 409 / 502 of the lower half of the table, and every `proxy-test`
+  that reached the gateway. One refused with 429 is not counted, so asking again does not prolong the wait.
 
 From the moment the slot is taken the rest of the request is also handed to `waitUntil`, so the slot is given
 back even when the browser goes away. On success the flow is stored as `pending` with
-`expires_at = created_at + 25 min`, rows older than 7 days are deleted, and `oauth.start` is audited
+`expires_at = created_at + 25 min`, its link (`auth_url`) and the proxy's label, so it can be listed again
+(`pending`); rows older than 7 days are deleted, and `oauth.start` is audited
 (`flow_id`, `member_id`, `template_account_id`, `proxy`: `"<protocol>://<host>:<port>"` without credentials or
 `"none"`, `proxy_id`: the gateway's id or `null`).
 
@@ -280,7 +313,7 @@ When the claim takes nothing, the flow as the claim found it decides the answer:
 | 200 | is `done` (the same flow submitted again: a second click, a retry after a timeout) | `{ account: { id, name, email } }` as the first time: name and email masked, taken from the stored account list; `name: ""`, `email: null` when the account is not in it. Nothing is done a second time |
 | 409 | is `exchanging`, claimed in the last 3 minutes: an earlier submit is still at work. Nothing ends | `{ error: "上一次提交还在处理中，请稍等一会儿再刷新列表查看。" }` |
 | 409 | is pending and valid, but the member has no room under the cap. The flow stays usable | `{ error: "每个成员最多添加 50 个账号，如需更多请联系管理员。" }` |
-| 400 | is unknown to this user (and member row), expired, `failed`, void (other template), or `exchanging` for more than 3 minutes (that finish died) | `{ error: "授权链接已失效，请重新生成授权链接。", flow_ended: true }` |
+| 400 | is unknown to this user (and member row), expired, `failed`, `canceled`, void (other template), or `exchanging` for more than 3 minutes (that finish died) | `{ error: "授权链接已失效，请重新生成授权链接。", flow_ended: true }` |
 
 **After the claim** every outcome ends the flow (`done` or `failed`), and every error carries `flow_ended: true`.
 The exchange, the template read and the list of the gateway's Anthropic accounts are asked for at the same
@@ -337,6 +370,67 @@ time; when the exchange does not work out, the other two answers are not waited 
 - Gateway calls of this feature time out after 25 s. After the claim the work is also handed to
   `waitUntil`, so it is given time to end properly if the browser goes away.
 - The messages that ask for a new link still contain `重新生成授权链接` (pages older than `flow_ended` look for it).
+- `finish` needs nothing but `flow_id` and `code`, so a flow found again through `pending` (after a page
+  reload, or in another session of the same user) is finished like any other.
+
+### `GET /api/oauth/anthropic/pending`
+
+For a page that was reloaded after the link was made: the links the caller can still finish, newest first
+(at most 20), as `{ flows: PendingFlow[] }`. Listed are flows that
+
+- were started by this session's gateway user as this member row (an admin: by that admin);
+- are `pending` (not being finished, finished, failed or cancelled), not expired, and have a stored link
+  (flows from before migration 0006 have none);
+- for a member: were made with the template the member has now; and only while the member's
+  `can_add_accounts` is on. These are the flows `finish` would still take.
+
+The gateway session id is never part of it. The answer is `{ flows: [] }` (not an error) when no OAuth key is
+configured or the member's permission is off, so the page can ask with every list refresh.
+
+### `POST /api/oauth/anthropic/cancel`
+
+Body `{ flow_id }`. One statement sets the caller's own `pending` flow to `canceled` (expired or not), so a
+link cannot be cancelled and claimed by `finish` at the same time. `200 { ok: true }`, and `oauth.cancel` is
+audited (`flow_id`, `member_id`). Any session may cancel its own flows; no permission is needed for that.
+
+| Status | When | Body |
+|---|---|---|
+| 400 | `flow_id` missing, not a string, or longer than 64 characters | `{ error: "请求格式无效" }` |
+| 400 | no such flow of this user (and member row), or it is not `pending` any more (being finished, done, failed, cancelled) | `{ error: "这个授权已经结束了。", flow_ended: true }` |
+
+A cancelled flow is over: `finish` answers it like any ended flow. The gateway is not told; its session runs
+out by itself, and the proxy record stays.
+
+### `POST /api/oauth/anthropic/proxy-test`
+
+Body `{ proxy }`, a proxy string as in `start` (here `null` is not accepted: there is nothing to test). For
+the users who may `start`. It finds or creates the proxy on the gateway exactly as `start` does, has the
+gateway test it, and answers `200 ProxyTestResult`. No flow and no link is made.
+
+| Status | When | Message |
+|---|---|---|
+| 503 | no OAuth key is configured | 添加账号功能尚未开启，请联系管理员。 |
+| 403 | a member without the permission or without a template | 您没有添加账号的权限，请联系管理员。 |
+| 400 | `proxy` is missing, not a string, or not a proxy in the form `start` accepts | 代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。 |
+| 400 | the proxy's host is obviously internal | 代理地址不能是本机或内网地址。 |
+| 429 | this gateway user already made 60 attempts (starts and proxy tests together) in the last hour | 测试代理的次数过多，请 1 小时后再试。 |
+| 400 | the gateway answers the creation of the proxy with a 4xx | 代理格式不正确，… |
+| 502 | the gateway cannot be reached or answers with an error (proxy list, proxy creation, the test itself) | 暂时无法生成授权链接，请稍后重试。 |
+
+- **The result is in the Worker's own words.** A working proxy: `ok: true` with `latency_ms` (rounded), `ip`
+  (the proxy's exit address, only if it is an IP address), `country`, `region`, `city` (only short plain
+  names). A failing one: `ok: false` and `reason`, one of five fixed texts chosen by keyword from the
+  gateway's message (timeout → 连接超时, refused → 连接被拒绝, authentication → 用户名或密码不对, name
+  resolution → 主机名解析失败, anything else → 代理不可用). The gateway's message itself, which may quote the
+  proxy's address or credentials, is never returned, logged or audited.
+- **Nothing is left behind by a failed test.** When the test fails and this request had created the proxy
+  record, the record is deleted again (best effort; the gateway refuses when an account uses it). A record
+  that was there before is never deleted, and neither is one that a start under way, a valid link or a finish
+  at work of this panel names (`oauth_flows.proxy_id`). A record created for a test that could not be made
+  at all (502) is kept.
+- A test that reached the gateway counts as one of the 60 attempts per hour; one refused with 429 does not.
+  From there on the request is also handed to `waitUntil`.
+- `oauth.proxy_test` is audited with `proxy` (the label, no credentials) and `ok`.
 
 ### Member settings (`PUT /api/admin/members/:id`)
 
@@ -386,6 +480,12 @@ Response envelope: `{ code, message, reason?, data }`; HTTP 200 with `code === 0
   and `password` are `""` without credentials) → `data: { id, ... }`. Called only when no identical proxy
   exists. A 4xx answer is taken as "the gateway does not accept this proxy" (400 to the user); a 5xx or no
   answer fails the start (502). It is not repeated.
+- `POST /api/v1/admin/proxies/:id/test` (no body) → `data: { success, message, latency_ms?, ip_address?, city?,
+  region?, country?, country_code? }`: the gateway connects through the proxy and reports. HTTP 200 also when
+  the proxy does not work (`success: false`); `message` is then free text that may quote the proxy's address or
+  credentials, so only keywords are taken from it. Called by `proxy-test`, and by `start` before the link.
+- `DELETE /api/v1/admin/proxies/:id` → deletes a proxy record; the gateway refuses when an account uses it.
+  Called only for a record the same request created and whose test failed.
 - `POST /api/v1/admin/accounts/generate-auth-url` body `{ "proxy_id"?: number }` → `data: { auth_url, session_id }`.
   The gateway keeps the session for 30 minutes.
 - `POST /api/v1/admin/accounts/exchange-code` body `{ session_id, code, "proxy_id"?: number }` →

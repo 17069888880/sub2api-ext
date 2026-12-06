@@ -47,6 +47,14 @@ export const MSG = {
   proxyRequired: '请填写代理，或选择不使用代理。（如果页面没有代理选项，请刷新页面）',
   proxyInvalid: '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。',
   proxyInternal: '代理地址不能是本机或内网地址。',
+  // Why the gateway's test of a proxy failed, as far as its message lets on. Only these go out.
+  proxyTimeout: '连接超时',
+  proxyRefused: '连接被拒绝',
+  proxyAuthFailed: '用户名或密码不对',
+  proxyDnsFailed: '主机名解析失败',
+  proxyUnusable: '代理不可用',
+  proxyTooManyTests: '测试代理的次数过多，请 1 小时后再试。',
+  oauthFlowOver: '这个授权已经结束了。',
   oauthTooManyStarts: '生成授权链接的次数过多，请 1 小时后再试。',
   oauthTooManyAccounts: '每个成员最多添加 50 个账号，如需更多请联系管理员。',
   oauthStartFailed: '暂时无法生成授权链接，请稍后重试。',
@@ -62,6 +70,9 @@ export const MSG = {
   oauthGatewayFailed: '暂时无法连接网关，请重新生成授权链接后再试。',
   oauthCreateFailed: '添加账号失败，请重新生成授权链接后再试。',
 } as const;
+
+// `reason` is one of the proxy* texts above.
+export const proxyTestFailedMessage = (reason: string) => `代理测试未通过：${reason}。请检查代理后再试。`;
 
 export class HttpError extends Error {
   constructor(

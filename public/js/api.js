@@ -73,8 +73,13 @@ export const Api = {
   deleteMember: (id) => api('DELETE', `/api/admin/members/${encodeURIComponent(id)}`),
   assignAccounts: (id, account_ids) => api('PUT', `/api/admin/members/${encodeURIComponent(id)}/accounts`, { account_ids }),
   adminAccounts: () => api('GET', '/api/admin/accounts'),
-  /** body: { template_account_id } for an admin, {} for a member. Answers { flow_id, auth_url, expires_at (ms) }. */
+  /** body: { proxy: string | null }, plus template_account_id from an admin. Answers { flow_id, auth_url, expires_at (ms) }. */
   oauthStart: (body = {}) => api('POST', '/api/oauth/anthropic/start', body),
   /** body: { flow_id, code, name? }. Answers { account: { id, name, email } }, masked like every member row. */
   oauthFinish: (body) => api('POST', '/api/oauth/anthropic/finish', body),
+  /** This user's started authorizations that can still be finished: { flows: [{ flow_id, auth_url, expires_at (ms), created_at, proxy: label | null }] }. */
+  oauthPending: () => api('GET', '/api/oauth/anthropic/pending'),
+  oauthCancel: (flow_id) => api('POST', '/api/oauth/anthropic/cancel', { flow_id }),
+  /** proxy: protocol://[user[:password]@]host:port. Answers { ok, latency_ms?, ip?, country?, region?, city?, reason? }. */
+  oauthProxyTest: (proxy) => api('POST', '/api/oauth/anthropic/proxy-test', { proxy }),
 };

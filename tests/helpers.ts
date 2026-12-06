@@ -129,6 +129,10 @@ export class FakeGateway {
   proxies: Record<string, unknown>[] = [];
   nextProxyId = 500;
   proxyCreateStatus: number | null = null; // creating a proxy is answered with this status
+  // The gateway's own test of a proxy (POST .../proxies/:id/test). Every proxy works unless
+  // `proxyTest` answers otherwise for it; like the real one it answers 200 also for a failure.
+  proxyTest: ((proxy: Record<string, unknown>) => Record<string, unknown> | undefined) | null = null;
+  proxyWorks = { success: true, message: 'Proxy is working', latency_ms: 123.4, ip_address: '203.0.113.77', city: 'Tokyo', region: 'Tokyo', country: 'Japan', country_code: 'JP' };
   private sessionSeq = 0;
 
   fetch: FetchFn = async (input, init = {}) => {
@@ -190,9 +194,25 @@ export class FakeGateway {
     }
     // The read key may only read lists, usage and concurrency; the OAuth key is not used for the last two.
     const oauthPath =
-      p === '/api/v1/admin/accounts' || /^\/api\/v1\/admin\/(accounts\/(\d+|generate-auth-url|exchange-code)|proxies|proxies\/all)$/.test(p);
+      p === '/api/v1/admin/accounts' ||
+      /^\/api\/v1\/admin\/(accounts\/(\d+|generate-auth-url|exchange-code)|proxies|proxies\/all|proxies\/\d+|proxies\/\d+\/test)$/.test(p);
     if (p.startsWith('/api/v1/admin/') && key !== FULL_KEY && oauthPath !== (key === OAUTH_KEY)) return err(403, 'FORBIDDEN', 'insufficient permissions');
     if (p === '/api/v1/admin/proxies/all' && method === 'GET') return ok(this.proxies);
+    const oneProxy = /^\/api\/v1\/admin\/proxies\/(\d+)(\/test)?$/.exec(p);
+    if (oneProxy && oneProxy[2] && method === 'POST') {
+      const proxy = this.proxies.find((x) => x.id === Number(oneProxy[1]));
+      if (!proxy) return err(404, 'PROXY_NOT_FOUND', 'proxy not found');
+      return ok(this.proxyTest?.(proxy) ?? this.proxyWorks);
+    }
+    if (oneProxy && !oneProxy[2] && method === 'DELETE') {
+      const id = Number(oneProxy[1]);
+      // Like the real one: a proxy that an account uses is not deleted.
+      if (this.accounts.some((a) => a.proxy_id === id)) return err(409, 'PROXY_IN_USE', 'proxy is used by accounts');
+      const at = this.proxies.findIndex((x) => x.id === id);
+      if (at < 0) return err(404, 'PROXY_NOT_FOUND', 'proxy not found');
+      this.proxies.splice(at, 1);
+      return ok({ message: 'deleted' });
+    }
     if (p === '/api/v1/admin/proxies' && method === 'POST') {
       const idem = headers.get('idempotency-key');
       if (!idem) return err(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header is required');

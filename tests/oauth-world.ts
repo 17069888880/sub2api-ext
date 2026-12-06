@@ -18,6 +18,15 @@ export const MSG_PROXY_REQUIRED = '请填写代理，或选择不使用代理。
 export const MSG_PROXY_FORMAT = '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。';
 export const MSG_PROXY_INTERNAL = '代理地址不能是本机或内网地址。';
 export const GW_DUP_LIST = '/api/v1/admin/accounts?platform=anthropic&page=1&page_size=100';
+export const PENDING = '/api/oauth/anthropic/pending';
+export const CANCEL = '/api/oauth/anthropic/cancel';
+export const PROXY_TEST = '/api/oauth/anthropic/proxy-test';
+export const gwProxyTest = (id: number) => `/api/v1/admin/proxies/${id}/test`; // the gateway's own test (POST)
+export const gwProxy = (id: number) => `/api/v1/admin/proxies/${id}`; // deleting a proxy record (DELETE)
+export const MSG_FLOW_OVER = '这个授权已经结束了。';
+export const MSG_START_FAILED = '暂时无法生成授权链接，请稍后重试。';
+export const MSG_TOO_MANY_TESTS = '测试代理的次数过多，请 1 小时后再试。';
+export const msgProxyTestFailed = (reason: string) => `代理测试未通过：${reason}。请检查代理后再试。`;
 
 export const MSG_REGENERATE = '授权链接已失效，请重新生成授权链接。';
 export const MSG_BAD_CODE = '授权码无效或已过期，请重新生成授权链接。';
@@ -136,6 +145,9 @@ export function world(opts: Parameters<typeof setup>[0] = {}) {
     // "none" through this default; `proxy: undefined` leaves the key out (see oauth-proxy.test.ts).
     start: (cookie: string | undefined, body: Record<string, unknown> = {}) => t.call('POST', START, { cookie, body: { proxy: null, ...body } }),
     finish: (cookie: string | undefined, body: unknown) => t.call('POST', FINISH, { cookie, body }),
+    pending: (cookie: string | undefined) => t.call('GET', PENDING, { cookie }),
+    cancel: (cookie: string | undefined, flow_id: unknown) => t.call('POST', CANCEL, { cookie, body: { flow_id } }),
+    proxyTest: (cookie: string | undefined, proxy: unknown) => t.call('POST', PROXY_TEST, { cookie, body: { proxy } }),
     flow: (id: string) => rows('SELECT * FROM oauth_flows WHERE id = ?', id)[0],
     audits: (action: string) => rows('SELECT actor_email, detail FROM audit_log WHERE action = ? ORDER BY id', action).map((r) => ({ actor: r.actor_email, ...JSON.parse(r.detail) })),
     gwCalls: (method: string, path: string) => t.gw.calls.filter((c) => c.method === method && c.path === path),

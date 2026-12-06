@@ -614,12 +614,12 @@ test('the gateway asking for a mixed-channel confirmation ends the flow; the con
 
 // ---- S11: starts ----
 
-test('starts that fail are limited too: 30 attempts per user per rolling hour', async () => {
+test('starts that fail are limited too: 60 attempts per user per rolling hour', async () => {
   const t0 = Date.parse('2026-12-01T00:00:00Z');
   let now = t0;
   const t = world({ now: () => now });
   const m = await t.member('member@example.com', 'pw-member', 99); // a template that does not exist
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 60; i++) {
     assert.equal((await t.start(m.cookie)).status, 409, `attempt ${i + 1}`);
     now += 1000;
   }
@@ -628,7 +628,7 @@ test('starts that fail are limited too: 30 attempts per user per rolling hour', 
   assert.deepEqual([blocked.status, blocked.body], [429, { error: MSG_TOO_MANY_STARTS }]);
   assert.equal(t.gw.calls.length, calls, 'the gateway is not asked any more');
   const attempts = () => t.rows('SELECT COUNT(*) AS n FROM oauth_start_attempts WHERE uid = 2')[0].n;
-  assert.equal(attempts(), 30, 'a refused attempt is not counted, so asking again does not prolong the wait');
+  assert.equal(attempts(), 60, 'a refused attempt is not counted, so asking again does not prolong the wait');
   assert.equal(t.rows('SELECT COUNT(*) AS n FROM oauth_flows')[0].n, 0);
 
   // A working template does not lift it, and it is per user.
@@ -642,7 +642,7 @@ test('starts that fail are limited too: 30 attempts per user per rolling hour', 
   now = t0 + HOUR;
   assert.equal((await t.start(m.cookie)).status, 200);
   assert.equal((await t.start(m.cookie)).status, 429);
-  assert.equal(attempts(), 30);
+  assert.equal(attempts(), 60, 'still 60 in the window');
 
   // Attempts that were let through count whether they ended in a link or not; the limit of 10
   // stays a limit on links (see "at most 10 links per user per rolling hour" in oauth.test.ts).
