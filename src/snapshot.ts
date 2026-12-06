@@ -2,7 +2,7 @@
 // data; the gateway is only waited for on the very first load. Otherwise it is refreshed in the
 // background in two stages (the list, then usage), each of which writes the row by itself.
 
-import { mergeAccount, pickUsage, type MergedAccount, type Snapshot } from './accounts.ts';
+import { mergeAccount, normalizeGroupIds, pickUsage, type Group, type MergedAccount, type Snapshot } from './accounts.ts';
 import { GatewayError, type GatewayClient } from './gateway.ts';
 
 const KEY = 'accounts';
@@ -118,15 +118,17 @@ export class SnapshotStore {
     await this.release(lease, leaseAfter());
   }
 
-  // List stage: list and concurrency together, usage carried over by account id from the stored
-  // row. Throws when the list cannot be had; nothing is written then, so the old snapshot stays.
+  // List stage: list, concurrency and groups together, usage carried over by account id from the
+  // stored row. Throws when the list cannot be had; nothing is written then, so the old snapshot stays.
   private async listStage(gw: GatewayClient, now: () => number, lease: Lease | null): Promise<Snapshot> {
-    const [list, current] = await Promise.all([gw.listAccounts(), gw.concurrency()]);
+    const [list, current, groups] = await Promise.all([gw.listAccounts(), gw.concurrency(), groupsIfAny(gw)]);
     const t = now();
     const build = (cur: Snapshot | null): Snapshot => {
       const usage = new Map(cur?.accounts.map((a) => [a.id, a.usage]));
       return {
         accounts: list.map((a) => ({ ...mergeAccount(a, undefined, current, t), usage: usage.get(a.id) ?? null })),
+        // No answer about groups: the ones stored stay, so the names do not come and go with it.
+        groups: groups ?? cur?.groups ?? [],
         updated_at: new Date(t).toISOString(),
         usage_updated_at: cur?.usage_updated_at ?? null,
       };
@@ -201,12 +203,31 @@ export class SnapshotStore {
   }
 }
 
+// Groups are decorative: they only give the ids on the rows a name. A call that fails must not
+// cost the list, so it answers null here (and says so in the log) instead of throwing.
+async function groupsIfAny(gw: GatewayClient): Promise<Group[] | null> {
+  try {
+    return await gw.listGroups();
+  } catch (e) {
+    console.error('account refresh: groups not fetched', e instanceof GatewayError ? e.detail : e);
+    return null;
+  }
+}
+
 // '' (the placeholder a first lease creates) and anything unreadable count as no snapshot.
+// A snapshot stored before accounts carried their groups has neither `groups` nor `group_ids`
+// on its rows, and a row put in by accountAdded() has the ids as its maker had them: whatever
+// is stored, every row read has a clean list.
 function parse(body: string): Snapshot | null {
   try {
     const s = JSON.parse(body) as Partial<Snapshot> | null;
     if (!s || !Array.isArray(s.accounts) || typeof s.updated_at !== 'string') return null;
-    return { accounts: s.accounts, updated_at: s.updated_at, usage_updated_at: s.usage_updated_at ?? null };
+    return {
+      accounts: s.accounts.map((a) => ({ ...a, group_ids: normalizeGroupIds(a.group_ids) })),
+      groups: Array.isArray(s.groups) ? s.groups : [],
+      updated_at: s.updated_at,
+      usage_updated_at: s.usage_updated_at ?? null,
+    };
   } catch {
     return null;
   }

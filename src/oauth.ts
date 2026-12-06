@@ -646,6 +646,7 @@ async function completeFlow(
         status_until: null,
         schedulable: true,
         usage: null,
+        group_ids: Array.isArray(template.group_ids) ? template.group_ids : [], // what the create call was sent
       },
       null,
     );

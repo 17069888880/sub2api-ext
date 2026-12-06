@@ -99,6 +99,8 @@ export class FakeGateway {
   accounts: Record<string, unknown>[] = [];
   usage: Record<number, unknown> = {};
   concurrency: Record<number, number> | 'fail' | 'disabled' = {};
+  groups: unknown[] = []; // GET /groups/all, as given: tests put malformed items here too
+  failGroups = false;
   down = false;
   failAccounts = false;
   failUsage: boolean | ((ids: number[]) => boolean) = false; // true: every chunk; function: the chunks it picks
@@ -192,7 +194,7 @@ export class FakeGateway {
       const items = all.slice((page - 1) * size, page * size);
       return ok({ items, total: all.length, page, page_size: size, pages: Math.max(1, Math.ceil(all.length / size)) });
     }
-    // The read key may only read lists, usage and concurrency; the OAuth key is not used for the last two.
+    // The read key may only read lists, usage, concurrency and groups; the OAuth key is not used for the last three.
     const oauthPath =
       p === '/api/v1/admin/accounts' ||
       /^\/api\/v1\/admin\/(accounts\/(\d+|generate-auth-url|exchange-code)|proxies|proxies\/all|proxies\/\d+|proxies\/\d+\/test)$/.test(p);
@@ -285,6 +287,7 @@ export class FakeGateway {
       for (const [id, n] of Object.entries(this.concurrency)) account[id] = { account_id: Number(id), current_in_use: n, max_capacity: 5 };
       return ok({ enabled: true, platform: {}, group: {}, account });
     }
+    if (p === '/api/v1/admin/groups/all' && method === 'GET') return this.failGroups ? err(503) : ok(this.groups);
     return err(404);
   };
 

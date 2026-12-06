@@ -1,6 +1,6 @@
 // Request pipeline and API routes.
 
-import { settled, toAdminRow, toMemberRow, type MergedAccount } from './accounts.ts';
+import { groupsOf, settled, toAdminRow, toMemberRow, type MergedAccount } from './accounts.ts';
 import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
 import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
@@ -280,13 +280,15 @@ const router = new Router<Ctx>()
     const allowed = member ? await ctx.db.accountOrigins(member.id) : null;
     // A member with nothing assigned needs no gateway data at all.
     if (allowed && allowed.size === 0) {
-      return json({ accounts: [], updated_at: new Date(ctx.now()).toISOString(), usage_updated_at: null, refreshing: false });
+      return json({ accounts: [], groups: [], updated_at: new Date(ctx.now()).toISOString(), usage_updated_at: null, refreshing: false });
     }
     const { snap, refreshing } = await ctx.snapshots.get(ctx.gw, ctx.now, ctx.waitUntil);
     const rows = allowed ? snap.accounts.filter((a) => allowed.has(a.id)) : snap.accounts;
     const t = ctx.now();
     return json({
       accounts: rows.map((a) => ({ ...toMemberRow(settled(a, t)), origin: allowed?.get(a.id) ?? 'assigned' })),
+      // Taken from the rows of this answer, not from the snapshot as a whole: see groupsOf.
+      groups: groupsOf(rows, snap.groups),
       updated_at: snap.updated_at,
       usage_updated_at: snap.usage_updated_at,
       refreshing,
@@ -296,7 +298,12 @@ const router = new Router<Ctx>()
     await requireAdmin(ctx);
     const { snap, refreshing } = await ctx.snapshots.get(ctx.gw, ctx.now, ctx.waitUntil);
     const t = ctx.now();
-    return json({ accounts: snap.accounts.map((a) => toAdminRow(settled(a, t))), updated_at: snap.updated_at, refreshing });
+    return json({
+      accounts: snap.accounts.map((a) => toAdminRow(settled(a, t))),
+      groups: groupsOf(snap.accounts, snap.groups),
+      updated_at: snap.updated_at,
+      refreshing,
+    });
   })
   .on('GET', '/api/admin/members', async (ctx) => {
     await requireAdmin(ctx);

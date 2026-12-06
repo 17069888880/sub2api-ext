@@ -140,9 +140,81 @@ test('admin sees all accounts masked, and unmasked in the picker', async () => {
   assert.ok(r.body.accounts[1].status_until);
   assert.equal(r.body.accounts[0].name, 'al********');
   const p = await t.call('GET', '/api/admin/accounts', { cookie });
-  assert.deepEqual(p.body.accounts[0], { id: 10, name: 'alpha-main', email: 'alpha@gmail.com', platform: 'anthropic', type: 'oauth', status: 'active' });
-  assert.deepEqual(Object.keys(p.body).sort(), ['accounts', 'refreshing', 'updated_at']);
+  assert.deepEqual(
+    p.body.accounts[0],
+    { id: 10, name: 'alpha-main', email: 'alpha@gmail.com', platform: 'anthropic', type: 'oauth', status: 'active', group_ids: [] },
+    'the picker row, unmasked',
+  );
+  assert.deepEqual(Object.keys(p.body).sort(), ['accounts', 'groups', 'refreshing', 'updated_at'], 'keys of the picker answer');
   await t.settle();
+});
+
+// Accounts 10 and 12 share group 5, 10 is also in group 2, 11 is alone in group 7, 13 is in no
+// group (the gateway then leaves the field out), and no account is in group 8.
+function withGroups() {
+  const t = withUsers();
+  t.gw.accounts = [
+    account(10, { name: 'alpha-main', group_ids: [5, 2] }),
+    account(11, { name: 'beta', group_ids: [7] }),
+    account(12, { name: 'gamma', group_ids: [5] }),
+    account(13, { name: 'delta' }),
+  ];
+  t.gw.groups = [
+    { id: 2, name: 'zeta-team', platform: 'anthropic', status: 'active', rate_multiplier: 1 },
+    { id: 5, name: 'alpha-pool', platform: 'anthropic', status: 'active', rate_multiplier: 1 },
+    { id: 7, name: 'other-openai', platform: 'openai', status: 'active', rate_multiplier: 2 },
+    { id: 8, name: 'nobody-in-here', platform: 'gemini', status: 'active', rate_multiplier: 1 },
+  ];
+  return t;
+}
+type Grouped = { id: number; group_ids: number[] };
+const groupIds = (rows: Grouped[]) => rows.map((a) => [a.id, a.group_ids]);
+
+test('groups: a member is told only about the groups their own accounts are in', async () => {
+  const t = withGroups();
+  t.addMember('member@example.com', [10, 13, 999]);
+  t.addMember('stranger@example.com', [12]);
+  const m = await t.login('member@example.com', 'pw-member');
+  const r = await t.call('GET', '/api/accounts', { cookie: m.cookie });
+  assert.equal(r.status, 200, 'member list');
+  assert.deepEqual(groupIds(r.body.accounts), [[10, [2, 5]], [13, []]], 'each row says which groups it is in');
+  assert.deepEqual(r.body.groups, [{ id: 5, name: 'alpha-pool' }, { id: 2, name: 'zeta-team' }], 'the groups of those rows, by name, id and name only');
+  const text = JSON.stringify(r.body);
+  for (const hidden of ['other-openai', 'nobody-in-here']) assert.ok(!text.includes(hidden), `${hidden} is no group of this member`);
+  await t.settle();
+
+  // Account 12 shares group 5 with account 10, which is also in group 2: that one is not this member's.
+  const s = await t.login('stranger@example.com', 'pw-x');
+  const other = await t.call('GET', '/api/accounts', { cookie: s.cookie });
+  assert.deepEqual(groupIds(other.body.accounts), [[12, [5]]], 'the other member has account 12 only');
+  assert.deepEqual(other.body.groups, [{ id: 5, name: 'alpha-pool' }], 'group 2 belongs to an account of somebody else');
+
+  // Accounts in no group, or none at all in the list: no groups.
+  const admin = await t.login('boss@example.com', 'pw-admin');
+  const assign = (id: number, account_ids: number[]) => t.call('PUT', `/api/admin/members/${id}/accounts`, { cookie: admin.cookie, body: { account_ids } });
+  const members = (await t.call('GET', '/api/admin/members', { cookie: admin.cookie })).body.members as { id: number; email: string }[];
+  const id = members.find((x) => x.email === 'stranger@example.com')!.id;
+  for (const [ids, rows] of [[[13], [[13, []]]], [[999], []]] as const) {
+    assert.equal((await assign(id, [...ids])).status, 200, `assign ${ids}`);
+    const none = await t.call('GET', '/api/accounts', { cookie: s.cookie });
+    assert.deepEqual(groupIds(none.body.accounts), rows, `rows when ${ids} is assigned`);
+    assert.deepEqual(none.body.groups, [], `no groups when ${ids} is assigned`);
+  }
+});
+
+test('groups: an admin gets the groups that occur in the list, in both account routes', async () => {
+  const t = withGroups();
+  const { cookie } = await t.login('boss@example.com', 'pw-admin');
+  const occurring = [{ id: 5, name: 'alpha-pool' }, { id: 7, name: 'other-openai' }, { id: 2, name: 'zeta-team' }];
+  const all = [[10, [2, 5]], [11, [7]], [12, [5]], [13, []]];
+  const r = await t.call('GET', '/api/accounts', { cookie });
+  assert.deepEqual(groupIds(r.body.accounts), all, 'rows of the account list');
+  assert.deepEqual(r.body.groups, occurring, 'a group without accounts is left out');
+  const p = await t.call('GET', '/api/admin/accounts', { cookie });
+  assert.deepEqual(groupIds(p.body.accounts), all, 'rows of the picker');
+  assert.deepEqual(p.body.groups, occurring, 'the picker names the same groups');
+  await t.settle();
+  assert.equal(t.gw.count('/api/v1/admin/groups/all'), 1, 'asked for once, with the list');
 });
 
 test('admin endpoints reject members and anonymous callers', async () => {

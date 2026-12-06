@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveStatus, maskEmail, maskName, mergeAccount, settled } from '../src/accounts.ts';
+import { deriveStatus, groupsOf, maskEmail, maskName, mergeAccount, normalizeGroupIds, settled, toAdminRow, toMemberRow } from '../src/accounts.ts';
 import { signSession, verifySession } from '../src/session.ts';
 import { clientKey, originAllowed } from '../src/app.ts';
 import { account } from './helpers.ts';
@@ -67,6 +67,36 @@ test('mergeAccount picks email fallback, usage windows and capacity', () => {
   const claude = (o: Record<string, unknown>) => mergeAccount(account(9, { credentials: {}, ...o }) as never, undefined, null, Date.now()).email;
   assert.equal(claude({ extra: { email_address: 'c@claude.test' } }), 'c@claude.test');
   assert.equal(claude({ credentials: { email_address: 'd@claude.test' }, extra: {} }), 'd@claude.test');
+});
+
+test('group ids are normalised: positive integers, each once, ascending, [] when there is no list', () => {
+  const ids = (over: Record<string, unknown>) => mergeAccount(account(1, over) as never, undefined, null, Date.now()).group_ids;
+  assert.deepEqual(ids({ group_ids: [5, 2, 5, 9, 2] }), [2, 5, 9], 'de-duplicated and sorted');
+  assert.deepEqual(ids({ group_ids: [10, 9, 100] }), [9, 10, 100], 'sorted as numbers, not as text');
+  assert.deepEqual(ids({ group_ids: [3, 0, -1, 1.5, '4', null, NaN, 2 ** 53, {}, [7]] }), [3], 'anything but a positive integer is dropped');
+  assert.deepEqual(ids({}), [], 'the gateway leaves the field out for an account in no group');
+  for (const odd of [null, [], '1,2', 7, { 0: 1, length: 1 }]) assert.deepEqual(ids({ group_ids: odd }), [], `not a list of ids: ${JSON.stringify(odd)}`);
+  assert.deepEqual(normalizeGroupIds([2, 1]), [1, 2], 'the same rule, used for stored rows');
+  assert.deepEqual(toAdminRow(mergeAccount(account(1, { group_ids: [4, 1] }) as never, undefined, null, Date.now())).group_ids, [1, 4], 'the picker row has them too');
+  assert.deepEqual(toMemberRow(mergeAccount(account(1, { group_ids: [4, 1] }) as never, undefined, null, Date.now())).group_ids, [1, 4], 'and the masked row');
+});
+
+test('groupsOf names the groups its rows are in, by name, and no others', () => {
+  const groups = [
+    { id: 1, name: 'beta', platform: 'anthropic' },
+    { id: 2, name: 'alpha', platform: 'openai' },
+    { id: 3, name: 'unused', platform: 'anthropic' },
+    { id: 4, name: 'alpha', platform: 'gemini' },
+    { id: 5, name: 'Zulu', platform: 'anthropic' },
+  ];
+  const rows = [{ group_ids: [1, 4] }, { group_ids: [] }, { group_ids: [2, 5, 99] }];
+  assert.deepEqual(
+    groupsOf(rows, groups),
+    [{ id: 5, name: 'Zulu' }, { id: 2, name: 'alpha' }, { id: 4, name: 'alpha' }, { id: 1, name: 'beta' }],
+    'plain string order, equal names by id; no platform, no unused group, no entry for an id without a known group',
+  );
+  assert.deepEqual(groupsOf([], groups), [], 'no rows, no groups');
+  assert.deepEqual(groupsOf(rows, []), [], 'no known groups: the ids stay on the rows, without names');
 });
 
 test('settled drops a temporary state whose end time has passed', () => {

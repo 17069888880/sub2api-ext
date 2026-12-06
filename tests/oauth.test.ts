@@ -910,9 +910,14 @@ test('isSameClaudeAccount and buildAccountPayload', () => {
 test('a new account is in its owner\'s list at once, before the gateway could be asked again', async () => {
   let now = Date.parse('2026-12-01T00:00:00Z');
   const t = world({ now: () => now });
+  // The template lists its groups in an order of its own; group 9 is the one of account 13.
+  t.gw.accounts[0].group_ids = [5, 2, 5];
+  t.gw.groups = [{ id: 2, name: 'two', platform: 'anthropic' }, { id: 5, name: 'five', platform: 'anthropic' }, { id: 9, name: 'nine', platform: 'anthropic' }];
   const m = await t.member('member@example.com', 'pw-member', 10, [13]);
   const list = () => t.call('GET', '/api/accounts', { cookie: m.cookie });
-  assert.deepEqual((await list()).body.accounts.map((a: { id: number }) => a.id), [13]);
+  const before = await list();
+  assert.deepEqual(before.body.accounts.map((a: { id: number }) => a.id), [13], 'the assigned account');
+  assert.deepEqual(before.body.groups, [{ id: 9, name: 'nine' }], 'so far the member has account 13 and is told about its group only');
   await t.settle();
 
   const s = await t.start(m.cookie);
@@ -930,6 +935,8 @@ test('a new account is in its owner\'s list at once, before the gateway could be
     [row.name, row.email, row.platform, row.type, row.status, row.capacity, row.usage],
     [done.body.account.name, 'Ne***@claude.test', 'anthropic', 'oauth', 'active', { current: null, max: 3 }, null],
   );
+  assert.deepEqual(row.group_ids, [2, 5], 'the row is in the groups of the template, each once and in order');
+  assert.deepEqual(after.body.groups, [{ id: 5, name: 'five' }, { id: 9, name: 'nine' }, { id: 2, name: 'two' }], 'and the member is now told their names');
   await t.settle();
 
   // The gateway answers again: after the cool-down the row is replaced by what the gateway says.
@@ -941,6 +948,7 @@ test('a new account is in its owner\'s list at once, before the gateway could be
   const fresh = await list();
   assert.equal(fresh.body.refreshing, false);
   assert.deepEqual(fresh.body.accounts.map((a: { id: number; capacity: unknown }) => [a.id, a.capacity]), [[13, { current: null, max: 5 }], [done.body.account.id, { current: 1, max: 3 }]]);
+  assert.deepEqual(fresh.body.accounts.map((a: { group_ids: number[] }) => a.group_ids), [[9], [2, 5]], 'the gateway says the same about the groups');
 });
 
 test('ADMIN_KEY_FULL_ACCESS lets the one admin key serve OAuth too; without it a lone admin key leaves the feature off', async () => {
