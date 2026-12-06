@@ -22,7 +22,12 @@
   "observability": { "enabled": true },
   "vars": {
     "GATEWAY_BASE_URL": "https://max20.cc",
-    "APP_ORIGIN": "https://ext.max20.cc"
+    "APP_ORIGIN": "https://ext.max20.cc",
+    // The gateway key stored as GATEWAY_ADMIN_KEY was created with full access, so it also serves
+    // the OAuth endpoints and account creation ("添加账号"). Remove this if that key is replaced by a scoped one.
+    "ADMIN_KEY_FULL_ACCESS": "true"
   }
-  // Secrets (never in this file): GATEWAY_ADMIN_KEY (gateway scoped admin API key), SESSION_SECRET (random, 32+ bytes).
+  // Secrets (never in this file): GATEWAY_ADMIN_KEY (gateway admin API key), SESSION_SECRET (random, 32+ bytes),
+  // GATEWAY_OAUTH_KEY (optional; a separate full-access gateway key for the account OAuth endpoints and creating
+  // accounts. When set it is used for those calls instead of GATEWAY_ADMIN_KEY).
 }

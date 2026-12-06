@@ -2,7 +2,7 @@
 // data; the gateway is only waited for on the very first load. Otherwise it is refreshed in the
 // background in two stages (the list, then usage), each of which writes the row by itself.
 
-import { mergeAccount, pickUsage, type Snapshot } from './accounts.ts';
+import { mergeAccount, pickUsage, type MergedAccount, type Snapshot } from './accounts.ts';
 import { GatewayError, type GatewayClient } from './gateway.ts';
 
 const KEY = 'accounts';
@@ -39,6 +39,17 @@ export class SnapshotStore {
   // The next read starts a refresh. A refresh already running cannot undo this (see write()).
   async markStale(): Promise<void> {
     await this.d1.prepare('UPDATE snapshots SET updated_at = 0 WHERE key = ?').bind(KEY).run();
+  }
+
+  // This service just created an account on the gateway. Its row is put into the stored list so
+  // the owner sees it at once, and the snapshot is marked stale so the next read asks the gateway
+  // for the real state. A refresh running right now may write a list fetched before the account
+  // existed; the stale mark survives that (see write()), so the following refresh brings it back.
+  async accountAdded(added?: MergedAccount): Promise<void> {
+    const row = added ? await this.read() : null;
+    if (!row || !added || row.snap.accounts.some((a) => a.id === added.id)) return this.markStale();
+    const snap: Snapshot = { ...row.snap, accounts: [...row.snap.accounts, added] };
+    await this.d1.prepare('UPDATE snapshots SET body = ?, updated_at = 0 WHERE key = ?').bind(JSON.stringify(snap), KEY).run();
   }
 
   async get(gw: GatewayClient, now: () => number, waitUntil: WaitUntil): Promise<{ snap: Snapshot; refreshing: boolean }> {

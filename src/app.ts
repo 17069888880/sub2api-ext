@@ -1,9 +1,10 @@
 // Request pipeline and API routes.
 
-import { settled, toAdminRow, toMemberRow } from './accounts.ts';
+import { settled, toAdminRow, toMemberRow, type MergedAccount } from './accounts.ts';
 import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
 import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
+import { OAUTH_GATEWAY_TIMEOUT_MS, canAddAccounts, isAccountId, oauthKey, registerOauthRoutes, requireSuitableTemplate } from './oauth.ts';
 import {
   COOKIE_NAME,
   PENDING_COOKIE,
@@ -28,21 +29,43 @@ export interface Env {
   GATEWAY_BASE_URL: string;
   APP_ORIGIN: string;
   GATEWAY_ADMIN_KEY: string;
+  // "true" when GATEWAY_ADMIN_KEY was created with full access on the gateway. It may then also
+  // be used for the OAuth endpoints and for creating accounts (see oauthKey in oauth.ts).
+  ADMIN_KEY_FULL_ACCESS?: string;
+  // Optional separate key for those calls; takes precedence when set.
+  GATEWAY_OAUTH_KEY?: string;
   SESSION_SECRET: string;
 }
 
 // waitUntil: where background work goes when no ExecutionContext is passed (tests await it).
-export type AppDeps = { fetch?: FetchFn; now?: () => number; gatewayTimeoutMs?: number; refreshTimeoutMs?: number; waitUntil?: WaitUntil };
+export type AppDeps = {
+  fetch?: FetchFn;
+  now?: () => number;
+  gatewayTimeoutMs?: number;
+  refreshTimeoutMs?: number;
+  oauthTimeoutMs?: number;
+  oauthRetryDelayMs?: number;
+  waitUntil?: WaitUntil;
+};
 
-type Ctx = {
+export type Ctx = {
   request: Request;
   env: Env;
   db: Db;
   gw: GatewayClient;
+  // Client for the OAuth and create calls (see oauth.ts and oauthKey); null when no key is set.
+  gwOauth: GatewayClient | null;
   now: () => number;
   snapshots: SnapshotStore;
+  // ExecutionContext.waitUntil: lets a snapshot refresh, or the rest of an OAuth finish, go on
+  // after the response was sent or the client has gone.
   waitUntil: WaitUntil;
   siteKey: { current: SiteKeyCache };
+  // Called after this service added a gateway account, so lists show it at once: the row is put
+  // into the stored snapshot and the snapshot is marked stale, so the next read refreshes it.
+  onAccountsChanged: (added?: MergedAccount) => Promise<void>;
+  // Pause between create attempts while the gateway says the first one is still running.
+  oauthRetryDelayMs: number;
 };
 
 const isLocalOrigin = (o: string) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o);
@@ -73,7 +96,7 @@ export function clientKey(ip: string): string {
   return full.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(':') + '::/64';
 }
 
-type Authed = { session: Session; member: MemberRecord | null };
+export type Authed = { session: Session; member: MemberRecord | null };
 
 async function requireSession(ctx: Ctx): Promise<Authed> {
   const token = readCookie(ctx.request, COOKIE_NAME);
@@ -183,11 +206,13 @@ async function login(ctx: Ctx): Promise<Response> {
     if (user.status && user.status !== 'active') throw fail(403, MSG.userDisabled, {}, done);
     const now = ctx.now();
     let role: Session['role'];
+    let member: MemberRecord | null = null;
     if (user.role === 'admin') {
       role = 'admin';
     } else {
       const m = await db.memberByEmail(user.email);
       if (!m || m.enabled !== 1) throw fail(403, MSG.noAccess, {}, done);
+      member = m;
       // The member row is bound to the first gateway user that logs in with its email; a
       // different gateway user (e.g. the email was re-registered) is refused until an admin resets it.
       if (!(await db.bindAndRecordLogin(m.id, user.id, now))) {
@@ -205,7 +230,7 @@ async function login(ctx: Ctx): Promise<Response> {
     const token = await signSession(env.SESSION_SECRET, { sid, uid: user.id, email: user.email, role, exp: Math.floor(now / 1000) + ttl });
     const headers = new Headers({ 'set-cookie': sessionCookie(token, ttl) });
     for (const c of done) headers.append('set-cookie', c);
-    return json({ user: { email: user.email, role } }, 200, headers);
+    return json({ user: { email: user.email, role, can_add_accounts: canAddAccounts(env, member) } }, 200, headers);
   } catch (e) {
     if (e instanceof GatewayError) counted = false;
     throw e;
@@ -247,12 +272,12 @@ const router = new Router<Ctx>()
   .on('GET', '/api/login-config', loginConfig)
   .on('POST', '/api/logout', logout)
   .on('GET', '/api/me', async (ctx) => {
-    const { session: s } = await requireSession(ctx);
-    return json({ user: { email: s.email, role: s.role } });
+    const { session: s, member } = await requireSession(ctx);
+    return json({ user: { email: s.email, role: s.role, can_add_accounts: canAddAccounts(ctx.env, member) } });
   })
   .on('GET', '/api/accounts', async (ctx) => {
     const { member } = await requireSession(ctx);
-    const allowed = member ? new Set(await ctx.db.accountIds(member.id)) : null;
+    const allowed = member ? await ctx.db.accountOrigins(member.id) : null;
     // A member with nothing assigned needs no gateway data at all.
     if (allowed && allowed.size === 0) {
       return json({ accounts: [], updated_at: new Date(ctx.now()).toISOString(), usage_updated_at: null, refreshing: false });
@@ -261,7 +286,7 @@ const router = new Router<Ctx>()
     const rows = allowed ? snap.accounts.filter((a) => allowed.has(a.id)) : snap.accounts;
     const t = ctx.now();
     return json({
-      accounts: rows.map((a) => toMemberRow(settled(a, t))),
+      accounts: rows.map((a) => ({ ...toMemberRow(settled(a, t)), origin: allowed?.get(a.id) ?? 'assigned' })),
       updated_at: snap.updated_at,
       usage_updated_at: snap.usage_updated_at,
       refreshing,
@@ -302,13 +327,28 @@ const router = new Router<Ctx>()
     const note = parseNote(body.note);
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new HttpError(400, MSG.enabledInvalid);
     if (body.reset_binding !== undefined && typeof body.reset_binding !== 'boolean') throw new HttpError(400, MSG.badRequest);
+    if (body.can_add_accounts !== undefined && typeof body.can_add_accounts !== 'boolean') throw new HttpError(400, MSG.badRequest);
+    const template = body.add_template_account_id as number | null | undefined;
+    if (template !== undefined && template !== null && !isAccountId(template)) throw new HttpError(400, MSG.accountIdsInvalid);
     const enabled = body.enabled as boolean | undefined;
     const resetBinding = body.reset_binding === true;
+    const canAdd = body.can_add_accounts as boolean | undefined;
     const m = await ctx.db.memberById(id);
     if (!m) throw new HttpError(404, MSG.memberNotFound);
-    await ctx.db.updateMember(id, { note, enabled, resetBinding }, ctx.now());
+    // The permission is only ever on together with a template. A template is checked against
+    // the gateway when it is set or changed; an unchanged one is not, so the permission can
+    // always be switched off, whatever state the gateway or its key is in.
+    const nextTemplate = template === undefined ? m.add_template_account_id : template;
+    if ((canAdd ?? m.can_add_accounts === 1) && nextTemplate === null) throw new HttpError(400, MSG.templateRequired);
+    if (isAccountId(template) && template !== m.add_template_account_id) await requireSuitableTemplate(ctx, template);
+    await ctx.db.updateMember(id, { note, enabled, resetBinding, canAddAccounts: canAdd, addTemplateAccountId: template }, ctx.now());
     if (enabled === false || resetBinding) await ctx.db.revokeMemberSessions(m.email);
-    await ctx.db.audit(admin.email, 'member.update', { id, note, enabled, reset_binding: resetBinding || undefined }, ctx.now());
+    await ctx.db.audit(
+      admin.email,
+      'member.update',
+      { id, note, enabled, reset_binding: resetBinding || undefined, can_add_accounts: canAdd, add_template_account_id: template },
+      ctx.now(),
+    );
     return json({ member: await ctx.db.member(id) });
   })
   .on('DELETE', '/api/admin/members/:id', async (ctx, p) => {
@@ -337,6 +377,8 @@ const router = new Router<Ctx>()
     return json({ member: await ctx.db.member(id) });
   });
 
+registerOauthRoutes(router, requireSession);
+
 export function createApp(deps: AppDeps = {}) {
   const siteKey: { current: SiteKeyCache } = { current: null };
   const now = deps.now ?? (() => Date.now());
@@ -356,16 +398,22 @@ export function createApp(deps: AppDeps = {}) {
         throw new HttpError(403, MSG.badOrigin);
       }
       const { handler, params } = router.match(request.method === 'HEAD' ? 'GET' : request.method, url.pathname);
+      const snapshots = new SnapshotStore(env.DB, deps.refreshTimeoutMs);
       const ctx: Ctx = {
         request,
         env,
         db: new Db(env.DB),
         gw: new GatewayClient(env.GATEWAY_BASE_URL, env.GATEWAY_ADMIN_KEY ?? '', fetchFn, deps.gatewayTimeoutMs),
+        gwOauth: oauthKey(env)
+          ? new GatewayClient(env.GATEWAY_BASE_URL, oauthKey(env), fetchFn, deps.oauthTimeoutMs ?? OAUTH_GATEWAY_TIMEOUT_MS)
+          : null,
         now,
-        snapshots: new SnapshotStore(env.DB, deps.refreshTimeoutMs),
+        snapshots,
         // Without either, background work still runs; it just is not tied to the request's lifetime.
         waitUntil: exec ? (p) => exec.waitUntil(p) : (deps.waitUntil ?? (() => {})),
         siteKey,
+        onAccountsChanged: (added) => snapshots.accountAdded(added),
+        oauthRetryDelayMs: deps.oauthRetryDelayMs ?? 3000,
       };
       return await handler(ctx, params);
     } catch (e) {

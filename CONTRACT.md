@@ -4,16 +4,23 @@ A separate admin panel for the sub2api gateway, hosted as one Cloudflare Worker 
 It reuses gateway logins and reads gateway data through the gateway's HTTP admin API with a scoped admin
 API key. It never reads the gateway's database. Its own data lives in D1 (`DB`).
 
+The one thing it writes to the gateway is an Anthropic account added by OAuth (see "Adding an account by
+OAuth"), through the same endpoints the gateway's own admin UI uses and with a second key.
+
 ## Roles
 
 - **admin**: any gateway user whose gateway role is `admin` (from `GET /api/v1/auth/me`). Always allowed.
-- **member**: a gateway user whose email is listed and enabled in `members`. Sees only the accounts assigned to them.
+- **member**: a gateway user whose email is listed and enabled in `members`. Sees only the accounts assigned to
+  them and the ones they added themselves. An admin decides per member whether they may add accounts.
 - Anyone else who logs in with valid gateway credentials gets 403 "no access" (still a valid login, just not allowed here).
 
 ## Worker environment
 
-- vars: `GATEWAY_BASE_URL` (e.g. `https://max20.cc`), `APP_ORIGIN` (`https://ext.max20.cc`)
-- secrets: `GATEWAY_ADMIN_KEY` (gateway scoped key, sent as header `x-api-key`), `SESSION_SECRET`
+- vars: `GATEWAY_BASE_URL` (e.g. `https://max20.cc`), `APP_ORIGIN` (`https://ext.max20.cc`), `ADMIN_KEY_FULL_ACCESS`
+  (`"true"` when `GATEWAY_ADMIN_KEY` was created with full access on the gateway; it then also serves the OAuth calls)
+- secrets: `GATEWAY_ADMIN_KEY` (gateway admin API key, sent as header `x-api-key`), `SESSION_SECRET`,
+  `GATEWAY_OAUTH_KEY` (optional; a separate full-access gateway key for the OAuth calls below, also sent as
+  `x-api-key`). Adding accounts is off when neither this key nor `ADMIN_KEY_FULL_ACCESS` is set
 - bindings: `DB` (D1), `ASSETS` (static files from `public/`; `run_worker_first` is `/api/*` only)
 
 ## D1 schema (migrations/0001_init.sql)
@@ -39,7 +46,8 @@ CREATE TABLE audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at INTEGER NOT NULL,
   actor_email TEXT NOT NULL,
-  action TEXT NOT NULL,                        -- login, login.denied, member.create, member.update, member.delete, accounts.assign
+  action TEXT NOT NULL,                        -- login, login.denied, member.create, member.update, member.delete, accounts.assign,
+                                               -- oauth.start, oauth.finish, oauth.failed
   detail TEXT NOT NULL DEFAULT ''
 );
 -- migrations/0004_snapshots.sql
@@ -50,6 +58,42 @@ CREATE TABLE snapshots (
   refresh_started_at INTEGER NOT NULL DEFAULT 0   -- ms; lease so only one refresh runs at a time
 );
 ```
+
+Added by `migrations/0005_member_oauth.sql`:
+
+```sql
+ALTER TABLE members ADD COLUMN can_add_accounts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE members ADD COLUMN add_template_account_id INTEGER;            -- gateway account id to copy settings from
+ALTER TABLE member_accounts ADD COLUMN source TEXT NOT NULL DEFAULT 'assigned';  -- 'assigned' | 'authorized'
+CREATE TABLE oauth_flows (
+  id TEXT PRIMARY KEY,                 -- random; the browser knows it as flow_id
+  uid INTEGER NOT NULL,                -- gateway user id of the session that started it
+  email TEXT NOT NULL,
+  member_id INTEGER,                   -- NULL when an admin started it
+  gateway_session_id TEXT NOT NULL,    -- never leaves the Worker; '' while the link is still being made (a reserved slot)
+  template_account_id INTEGER NOT NULL,
+  proxy_id INTEGER,                    -- the template's proxy when the link was made
+  state TEXT NOT NULL DEFAULT 'pending',   -- pending | exchanging | done | failed
+  account_id INTEGER,                  -- set when done; on a failed flow: its account was taken over by a later flow
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,         -- created_at + 25 minutes (inside the gateway's 30)
+  claimed_at INTEGER,                  -- when finish claimed it; an 'exchanging' flow counts as running for 3 minutes
+  identity TEXT                        -- the Claude account, known after the exchange: 'uuid:<account_uuid>' or 'email:<address>', lowercased; never leaves the Worker
+);
+CREATE INDEX idx_oauth_flows_uid_created ON oauth_flows (uid, created_at);
+CREATE INDEX idx_oauth_flows_identity ON oauth_flows (identity);
+CREATE INDEX idx_oauth_flows_member_state ON oauth_flows (member_id, state);
+CREATE TABLE oauth_start_attempts (    -- every start that went as far as asking the gateway, whether a link came out or not
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uid INTEGER NOT NULL,                -- gateway user id
+  at INTEGER NOT NULL
+);
+CREATE INDEX idx_oauth_start_attempts_uid_at ON oauth_start_attempts (uid, at);
+```
+
+`member_accounts.source` is `authorized` for an account the member added themselves and `assigned` for one an
+admin gave them. Replacing a member's set (`PUT /api/admin/members/:id/accounts`) keeps the rows that stay as
+they are, deletes the ones that left the set and inserts the new ones as `assigned`.
 
 ## Session
 
@@ -68,25 +112,31 @@ CREATE TABLE snapshots (
 
 | Method & path | Who | Request | Response |
 |---|---|---|---|
-| `POST /api/login` | anyone | `{ email, password, totp_code? }` | `200 { user: { email, role } }` + cookie; `401 {error}` bad credentials; `403 {error}` no access; `428 { error, need_totp: true }` when the gateway asks for a 2FA code |
+| `POST /api/login` | anyone | `{ email, password, totp_code? }` | `200 { user: User }` + cookie; `401 {error}` bad credentials; `403 {error}` no access; `428 { error, need_totp: true }` when the gateway asks for a 2FA code |
 | `POST /api/logout` | any session | — | `200 { ok: true }`, clears cookie |
-| `GET /api/me` | any session | — | `200 { user: { email, role } }`; `401` when not logged in |
-| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], updated_at, usage_updated_at, refreshing }` — a member gets only assigned accounts, masked; an admin gets all accounts, masked too |
+| `GET /api/me` | any session | — | `200 { user: User }`; `401` when not logged in |
+| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
 | `GET /api/admin/members` | admin | — | `200 { members: Member[] }` |
 | `POST /api/admin/members` | admin | `{ email, note? }` | `200 { member }`; `409` if the email exists |
-| `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding? }` | `200 { member }` |
+| `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding?, can_add_accounts?: boolean, add_template_account_id?: number \| null }` | `200 { member }`; `400` for the permission without a template or a template that is not suitable; `503` when a template has to be checked and no OAuth key is configured |
 | `DELETE /api/admin/members/:id` | admin | — | `200 { ok: true }` |
 | `PUT /api/admin/members/:id/accounts` | admin | `{ account_ids: number[] }` (replaces the whole set) | `200 { member }` |
 | `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
+| `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ template_account_id }` (required); member: `{}` (the template comes from the member row; a body value is ignored) | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
+| `POST /api/oauth/anthropic/finish` | the user who started the flow | `{ flow_id, code, name? }` | `200 { account: { id, name, email } }` — name and email masked like every member row; `400` `403` `409` `500` `502` `503`, see below. An error after which the flow cannot be used any more is `{ error, flow_ended: true }` |
 
 Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
 the account list was fetched from the gateway, `usage_updated_at` the ISO time usage last arrived (`null` until it
 first does), and `refreshing: true` means a refresh is under way, so asking again in a few seconds may give newer data.
 
 ```ts
+type User = { email: string; role: "admin" | "member"; can_add_accounts: boolean };
+// can_add_accounts: for an admin, an OAuth key is configured; for a member, a key is configured, the member's
+// can_add_accounts is on and a template account is chosen.
 type Window = { utilization: number | null; resets_at: string | null }; // utilization 0-100, null when unknown
 type AccountRow = {
   id: number;
+  origin: "assigned" | "authorized"; // "authorized": the member added it themselves. Always "assigned" in an admin's list
   name: string;            // masked: first 2 characters kept, the rest replaced by "*" (same length)
   email: string | null;    // masked: local part keeps first 2 chars + "***", domain kept: "ab***@gmail.com"
   platform: string;        // e.g. "anthropic", "openai", "gemini"
@@ -98,8 +148,177 @@ type AccountRow = {
   usage: { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; thirty_day?: Window } | null;
 };
 type AdminAccountRow = { id: number; name: string; email: string | null; platform: string; type: string; status: AccountRow["status"] }; // name and email NOT masked (admins are gateway admins)
-type Member = { id: number; email: string; note: string; enabled: boolean; bound: boolean; last_login_at: number | null; account_ids: number[] }; // last_login_at in ms
+type Member = {
+  id: number; email: string; note: string; enabled: boolean; bound: boolean;
+  last_login_at: number | null;            // ms
+  account_ids: number[];
+  can_add_accounts: boolean;               // may add Anthropic accounts by OAuth
+  add_template_account_id: number | null;  // gateway account whose settings a new account copies
+  authorized_account_ids: number[];        // the subset of account_ids the member added themselves
+};
 ```
+
+## Adding an account by OAuth
+
+An admin, or a member an admin has allowed, adds an Anthropic account in two requests. In between, the user
+opens `auth_url`, signs in to the Claude account, approves, and copies the code the page shows (`xxxx#yyyy`).
+The Worker repeats the calls of the gateway's own admin UI (see "Gateway API used"). The tokens, the pasted
+code and the gateway session id stay in the Worker: they are not returned, not logged and not audited.
+
+The gateway can be slow: a call may take many seconds or run into the 25 s timeout. `finish` is built for
+that. It asks for what it needs at the same time, never creates an account it could not check for a duplicate,
+and writes the id of its flow into the new account's `notes`, so an account whose create call never answered,
+or whose link was never written, is found again instead of being lost or created twice.
+
+Settings of the new account come from a **template account**: an existing gateway account with platform
+`anthropic` and type `oauth` that is in at least one group (`group_ids` not empty; without a group the new
+account would never be scheduled, or the gateway would put it in its default group). An admin names it in
+each `start`; for a member it is `members.add_template_account_id`. Copied from the template:
+
+- top level: `concurrency`, `priority`, `rate_multiplier`, `group_ids`, `load_factor` (only when present), `proxy_id`
+- from `extra`, only these keys when present: `base_rpm`, `rpm_strategy`, `rpm_sticky_buffer`,
+  `user_msg_queue_mode`, `enable_tls_fingerprint`, `tls_fingerprint_profile_id`, `session_id_masking_enabled`,
+  `window_cost_limit`, `window_cost_sticky_reserve`, `max_sessions`, `session_idle_timeout_minutes`,
+  `cache_ttl_override_enabled`, `cache_ttl_override_target`, `custom_base_url_enabled`, `custom_base_url`
+- from `credentials`, only these keys when present: `model_mapping`, `intercept_warmup_requests`,
+  `temp_unschedulable_enabled`, `temp_unschedulable_rules`
+
+The template's `proxy_id` is read when the link is made, stored with the flow and sent in all three gateway
+calls of that flow (omitted from all three when the template has none). Everything else is read from the
+template again when the account is created.
+
+### `POST /api/oauth/anthropic/start`
+
+Checks, in this order:
+
+| Status | When | Message |
+|---|---|---|
+| 503 | no OAuth key is configured | 添加账号功能尚未开启，请联系管理员。 |
+| 403 | a member without the permission or without a template | 您没有添加账号的权限，请联系管理员。 |
+| 400 | admin: `template_account_id` missing (请先选择参照账号) or not a positive integer (账号 ID 无效) | |
+| 409 | member: already has 50 accounts with source `authorized` | 每个成员最多添加 50 个账号，如需更多请联系管理员。 |
+| 429 | this gateway user, in the last hour, already has 10 links issued, or already made 30 attempts | 生成授权链接的次数过多，请 1 小时后再试。 |
+| 409 | the template does not exist, is not `anthropic` / `oauth`, or is in no group | member: 参照账号已不可用，请联系管理员重新设置。 admin: 参照账号已不可用，请换一个参照账号。 |
+| 502 | the gateway cannot be reached, answers with an error, or its link is not an `https:` URL | 暂时无法生成授权链接，请稍后重试。 |
+
+Two limits per gateway user per rolling hour, both counted in D1 in one transaction with the inserts they
+count, so parallel requests cannot exceed them:
+
+- **10 links.** A slot (an `oauth_flows` row without a gateway session) is taken before the gateway is called
+  and given back when no link comes out, so only issued links count. A slot whose start never came back is
+  dropped after 2 minutes; a link that arrives for a slot that is gone is not handed out (502).
+- **30 attempts** (`oauth_start_attempts`): every start that got this far, whether it ended in a link or in the
+  409 / 502 above. A start refused with 429 is not counted, so asking again does not prolong the wait.
+
+From the moment the slot is taken the rest of the request is also handed to `waitUntil`, so the slot is given
+back even when the browser goes away. On success the flow is stored as `pending` with
+`expires_at = created_at + 25 min`, rows older than 7 days are deleted, and `oauth.start` is audited
+(`flow_id`, `member_id`, `template_account_id`).
+
+### `POST /api/oauth/anthropic/finish`
+
+`code`: string, trimmed, 1-2048 characters. `name`: optional string, trimmed, at most 64 characters; when
+empty the account is named after the Claude account's email, or `claude-<first 8 characters of the flow id>`
+when the gateway reports no email.
+
+**`flow_ended`.** An error answer after which this flow cannot be used any more is
+`{ "error": "...", "flow_ended": true }`: the page then goes back to its first step (a new link is needed, if
+the user wants to try again at all). An error without `flow_ended` leaves the flow as it was; the same link
+and the same code can be submitted again. The tables below say which is which.
+
+Before the flow is touched (it stays as it is; no `flow_ended`):
+
+| Status | When | Message |
+|---|---|---|
+| 503 | no OAuth key is configured | 添加账号功能尚未开启，请联系管理员。 |
+| 403 | member: `can_add_accounts` is no longer on | 您没有添加账号的权限，请联系管理员。 |
+| 400 | `flow_id` missing or not a string, `name` not a string (请求格式无效); bad `code` (请输入有效的授权码); `name` too long (账号名称不能超过 64 个字符) | |
+
+**The claim.** One statement moves the flow from `pending` to `exchanging` and sets `claimed_at`, so of any
+number of concurrent submits one runs. It only succeeds when the flow is pending, not expired, and was started
+by this session's gateway user as this member row (an admin's flow: by that admin). For a member it also requires
+
+- that the link was made with the template the member has now (`template_account_id` equals the member's
+  current `add_template_account_id`): a link made with another template is void;
+- room under the cap of 50: the member's `authorized` accounts plus the member's other flows that are being
+  finished right now (`exchanging`, claimed in the last 3 minutes) must be fewer than 50. So parallel
+  finishes cannot exceed the cap.
+
+When the claim takes nothing, the flow as the claim found it decides the answer:
+
+| Status | The flow | Body |
+|---|---|---|
+| 200 | is `done` (the same flow submitted again: a second click, a retry after a timeout) | `{ account: { id, name, email } }` as the first time: name and email masked, taken from the stored account list; `name: ""`, `email: null` when the account is not in it. Nothing is done a second time |
+| 409 | is `exchanging`, claimed in the last 3 minutes: an earlier submit is still at work. Nothing ends | `{ error: "上一次提交还在处理中，请稍等一会儿再刷新列表查看。" }` |
+| 409 | is pending and valid, but the member has no room under the cap. The flow stays usable | `{ error: "每个成员最多添加 50 个账号，如需更多请联系管理员。" }` |
+| 400 | is unknown to this user (and member row), expired, `failed`, void (other template), or `exchanging` for more than 3 minutes (that finish died) | `{ error: "授权链接已失效，请重新生成授权链接。", flow_ended: true }` |
+
+**After the claim** every outcome ends the flow (`done` or `failed`), and every error carries `flow_ended: true`.
+The exchange, the template read and the list of the gateway's Anthropic accounts are asked for at the same
+time; when the exchange does not work out, the other two answers are not waited for. Then, in this order:
+
+| Status | When | Message | `oauth.failed` reason |
+|---|---|---|---|
+| 400 | the gateway answers the exchange with anything but a success | 授权码无效或已过期，请重新生成授权链接。 | `exchange_rejected` |
+| 502 | network error or timeout during the exchange | 暂时无法连接网关，请重新生成授权链接后再试。 | `exchange_unreachable` |
+| 409 | another flow for the same Claude account is being finished right now | 这个 Claude 账号正在添加中，请稍等一会儿再刷新列表查看。 | `identity_busy` |
+| 502 | the account list could not be read, twice | 暂时无法核对这个账号是否已经添加过，请稍后重新生成授权链接再试。 | `duplicate_check_failed` |
+| 409 | the Claude account is already on the gateway (and is not this user's own unlinked account, see below) | 这个 Claude 账号已经在平台里了，不能重复添加。 | `duplicate_account` |
+| 409 | the template is gone, no longer `anthropic` / `oauth`, or in no group | as in `start` | `template_unusable` |
+| 502 | the template cannot be read (network error, timeout, or an error answer other than 404) | 暂时无法连接网关，请重新生成授权链接后再试。 | `template_unreachable` |
+| 409 | the gateway answers the create with its mixed-channel warning | 参照账号所在的分组混用了不同渠道的账号，需要管理员在网关后台确认后才能添加，请联系管理员。 | `create_mixed_channel` |
+| 502 | the account could not be created | 添加账号失败，请重新生成授权链接后再试。 | `create_rejected`, `create_unreachable` |
+| 500 | anything unexpected (for example D1 failing three times while linking) | 服务器错误，请稍后重试。 | `internal_error` |
+| 200 | the account exists and is recorded | — | — |
+
+- **One finish per Claude account at a time.** After the exchange the flow's `identity` is set
+  (`uuid:<account_uuid>`, else `email:<email_address>`, lowercased; none when the gateway reports neither) by
+  one statement that only succeeds when no other flow with that identity is `exchanging` with `claimed_at` in
+  the last 3 minutes. Two finishes side by side would both pass the duplicate check and both create the account.
+- **Duplicate check, failing closed.** The gateway's Anthropic accounts are compared by `account_uuid`; when
+  either side has none, by `email_address` (case-insensitive). Both are looked up in `extra`, then
+  `credentials`. A list that cannot be read is asked for once more; without it nothing is created. Because the
+  list is read while the exchange runs, it is read again when another flow for the same identity was claimed
+  in the last 10 minutes and the first reading shows no such account: that flow's account may have appeared
+  only afterwards.
+- **Create.** `notes` is `由 <user email> 通过扩展后台授权添加（流程 <flow id>）`. A fresh UUID is sent as
+  `Idempotency-Key`; after a network error or a 5xx the call is repeated once with the same key, and while
+  the gateway answers `IDEMPOTENCY_IN_PROGRESS` / `IDEMPOTENCY_RETRY_BACKOFF` it is asked again up to 5 times.
+  `confirm_mixed_channel_risk` is never sent.
+- **A create whose outcome is not known** (no answer, a 5xx, or still "in progress" after the waits): the
+  Anthropic account list is read once more and searched for an account whose notes carry this flow's id.
+  Found: the finish goes on exactly as after a create that answered, with that account. Not found (or the
+  list cannot be read): 502 as in the table.
+- **Taking over one's own unlinked account.** When the duplicate check finds the same Claude account and its
+  notes carry the id of a flow that belongs to the same gateway user and the same member row, is `failed` or
+  `exchanging`, and has no `account_id`, it is the account an earlier attempt of this user created without
+  getting to record it. It is not refused and no second account is created: it is linked, the current flow
+  becomes `done` with its id, `oauth.finish` is audited with `adopted_from_flow`, and the answer is the 200 of
+  any success (name and email are the account's own; a `name` in the request is ignored). The earlier flow
+  gets the `account_id` too, so the same account is taken over only once.
+- **Recording.** For a member the account is linked in `member_accounts` with `source = 'authorized'` and the
+  flow becomes `done` with `account_id`, in one transaction; that write is tried up to 3 times. After it,
+  nothing fails the request: `oauth.finish` (`flow_id`, `member_id`, `account_id`, `adopted_from_flow` when it
+  applies) is audited, and the account's row is put into the stored account list so the lists show it at
+  once; a failure of either is logged. If the write fails 3 times the answer is the 500 above, `oauth.failed`
+  carries the `account_id`, and the user's next attempt takes the account over.
+- `oauth.failed` detail: `flow_id`, `member_id`, `reason`, and where they apply `gateway_status`,
+  `gateway_reason` (the gateway's reason code, never its free-text message), `template_account_id`,
+  `account_id` (only if the failure came after the account existed).
+- Gateway calls of this feature time out after 25 s. After the claim the work is also handed to
+  `waitUntil`, so it is given time to end properly if the browser goes away.
+- The messages that ask for a new link still contain `重新生成授权链接` (pages older than `flow_ended` look for it).
+
+### Member settings (`PUT /api/admin/members/:id`)
+
+- `can_add_accounts` can only be on together with a template: turning it on without one (in the same request
+  or already stored), or clearing the template while it stays on, is `400` 请先选择参照账号.
+- A template id that is set or changed is checked against the gateway: `400`
+  该账号不能作为参照账号，请选择一个 Anthropic OAuth 账号。 when it does not exist or is not `anthropic` / `oauth`,
+  `400` 参照账号没有加入任何分组，添加的新账号将不会被调度，请换一个参照账号。 when it is in no group,
+  `503` when no OAuth key is configured, `502` when the gateway cannot be reached. A request that repeats
+  the stored id is not checked again, so the permission can always be switched off.
+- Changing a member's template makes the links that member already has void (see the claim in `finish`).
 
 ## Gateway API used (via `GATEWAY_BASE_URL`, header `x-api-key: GATEWAY_ADMIN_KEY`)
 
@@ -118,6 +337,33 @@ Response envelope: `{ code, message, data }`.
 
 Scoped key permissions (one rule covering all accounts: every account type, `all_groups` + `include_ungrouped`):
 `accounts.read`, `accounts.identity.read`, `accounts.usage.read`; global: `ops.read`.
+
+### For adding an account by OAuth (header `x-api-key`, 25 s timeout)
+
+These calls need a key with full access: the gateway's scoped keys cannot reach the OAuth endpoints. The key is
+`GATEWAY_OAUTH_KEY` when set, else `GATEWAY_ADMIN_KEY` when the var `ADMIN_KEY_FULL_ACCESS` is `"true"` (the
+production setup: one full-access key for everything). Below, "the OAuth key" means whichever of the two applies.
+
+Response envelope: `{ code, message, reason?, data }`; HTTP 200 with `code === 0` is success.
+
+- `GET /api/v1/admin/accounts/:id` → `data: { id, name, platform, type, credentials, extra, proxy_id,
+  concurrency, priority, rate_multiplier, load_factor?, group_ids? }` (the template; secret values in
+  `credentials` are already removed by the gateway). HTTP 404 means it does not exist.
+- `POST /api/v1/admin/accounts/generate-auth-url` body `{ "proxy_id"?: number }` → `data: { auth_url, session_id }`.
+  The gateway keeps the session for 30 minutes.
+- `POST /api/v1/admin/accounts/exchange-code` body `{ session_id, code, "proxy_id"?: number }` →
+  `data: { access_token, token_type, expires_in, expires_at, refresh_token, scope, org_uuid, account_uuid, email_address }`.
+- `GET /api/v1/admin/accounts?platform=anthropic&page=N&page_size=100` → the list above, for the duplicate check
+  and for finding an account again by the flow id in its `notes`. Fields used per item: `id`, `name`, `notes`,
+  `extra.account_uuid`, `extra.email_address` (both also looked for in `credentials`).
+- `POST /api/v1/admin/accounts` with header `Idempotency-Key: <uuid>`, body
+  `{ name, notes, platform: "anthropic", type: "oauth", credentials: { ...exchange data, template settings },
+  extra: { org_uuid, account_uuid, email_address, template settings }, proxy_id?, concurrency, priority,
+  rate_multiplier, load_factor?, group_ids }` → `data: { id, name, ... }`. A repeat with the same key while the
+  first call is still being worked on answers `409` with reason `IDEMPOTENCY_IN_PROGRESS`; it is asked again a few times.
+  One refusal comes without the envelope: HTTP `409` with `{ "error": "mixed_channel_warning", "message": "..." }`,
+  when the groups mix accounts of different channels and the gateway wants that confirmed
+  (`confirm_mixed_channel_risk: true` in the body). The Worker never sends that confirmation.
 
 Status derivation (first match wins): gateway `status` = `error` → `error`; `status` not `active` → `disabled`;
 `temp_unschedulable_until` in the future → `temp_unschedulable`; `rate_limit_reset_at` in the future → `rate_limited`;

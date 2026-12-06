@@ -1,3 +1,5 @@
 GATEWAY_BASE_URL=http://127.0.0.1:18080
 GATEWAY_ADMIN_KEY=adm_sc_replace_me
 SESSION_SECRET=replace-with-64-hex-chars
+# "true" when GATEWAY_ADMIN_KEY has full access on the gateway; it then also serves "添加账号" (OAuth).
+ADMIN_KEY_FULL_ACCESS=true

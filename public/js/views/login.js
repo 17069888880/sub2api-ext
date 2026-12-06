@@ -179,7 +179,7 @@ export function renderLogin(container, ctx) {
       try {
         const { user } = await Api.login(body);
         toast('登录成功！欢迎回来。', 'success');
-        ctx.onLogin(user);
+        await ctx.onLogin(user); // also reads what this user may do, before the first page is drawn
       } catch (err) {
         const b = err.body || {};
         if (err.status === 428 && b.need_totp) {

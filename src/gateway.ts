@@ -22,10 +22,31 @@ export type GatewayAccount = {
   rate_limit_reset_at?: string | null;
   overload_until?: string | null;
   temp_unschedulable_until?: string | null;
+  notes?: string | null;
   // OpenAI accounts keep the address under `email`, Anthropic OAuth accounts under `email_address`.
-  credentials?: { email?: string; email_address?: string } | null;
-  extra?: { email?: string; email_address?: string } | null;
+  credentials?: ({ email?: string; email_address?: string } & Record<string, unknown>) | null;
+  extra?: ({ email?: string; email_address?: string } & Record<string, unknown>) | null;
 };
+
+// One account as GET /api/v1/admin/accounts/:id returns it (the gateway has already removed the
+// secret values from `credentials`).
+export type GatewayAccountDetail = GatewayAccount & {
+  proxy_id?: number | null;
+  priority?: number;
+  rate_multiplier?: number;
+  load_factor?: number | null;
+  group_ids?: number[] | null;
+};
+
+// Answer of exchange-code: access_token, refresh_token, expiry, scope, org_uuid, account_uuid,
+// email_address. Secret: it goes back to the gateway inside the create call and nowhere else.
+export type OauthTokens = Record<string, unknown>;
+
+// A gateway answer that is not a success. `reason` is the envelope's machine-readable reason
+// (like USER_NOT_ACTIVE), kept only when it looks like one: never free text, which could quote
+// what was sent.
+export type GatewayRefusal = { ok: false; status: number; reason: string };
+export const MIXED_CHANNEL_WARNING = 'MIXED_CHANNEL_WARNING';
 
 export type GatewayWindow = { utilization?: number; utilization_unknown?: boolean; resets_at?: string | null } | null;
 export type GatewayUsage = Record<string, GatewayWindow | unknown>;
@@ -76,15 +97,24 @@ export class GatewayClient {
     return { status: res.status, body };
   }
 
-  private async admin<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // A call with the key. Returns whatever the gateway answered; only a network error or timeout throws.
+  private keyed<T>(path: string, init: RequestInit = {}): Promise<{ status: number; body: Envelope<T> }> {
     const headers = new Headers(init.headers);
     headers.set('x-api-key', this.adminKey);
     headers.set('accept', 'application/json');
-    const { status, body } = await this.call<T>(path, { ...init, headers });
+    return this.call<T>(path, { ...init, headers });
+  }
+
+  private async admin<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const { status, body } = await this.keyed<T>(path, init);
     if (status !== 200 || body.code !== 0 || body.data == null) {
       throw new GatewayError(`${path}: status ${status} code ${body.code ?? '-'}`);
     }
     return body.data;
+  }
+
+  private post<T>(path: string, payload: unknown, headers: Record<string, string> = {}) {
+    return this.keyed<T>(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(payload) });
   }
 
   // POST /api/v1/auth/login, then /login/2fa when a code is supplied. Gateway statuses are
@@ -136,9 +166,10 @@ export class GatewayClient {
     return { id: u.id, email: u.email, role: String(u.role ?? ''), status: String(u.status ?? '') };
   }
 
-  async listAccounts(): Promise<GatewayAccount[]> {
+  async listAccounts(filter: { platform?: string } = {}): Promise<GatewayAccount[]> {
     type Page = { items?: GatewayAccount[]; pages?: number };
-    const get = (page: number) => this.admin<Page>(`/api/v1/admin/accounts?page=${page}&page_size=${PAGE_SIZE}`);
+    const only = filter.platform ? `platform=${encodeURIComponent(filter.platform)}&` : '';
+    const get = (page: number) => this.admin<Page>(`/api/v1/admin/accounts?${only}page=${page}&page_size=${PAGE_SIZE}`);
     const first = await get(1);
     const pages = Math.min(Math.max(1, Number(first.pages) || 1), MAX_PAGES);
     // The scoped list filters items after paging, so a page can be short or empty while later
@@ -197,6 +228,75 @@ export class GatewayClient {
       return null;
     }
   }
+
+  // The calls below repeat what the gateway's own admin UI does to add an Anthropic account by
+  // OAuth. They need the key with write permission (GATEWAY_OAUTH_KEY). Their errors carry the
+  // path and status only: never a request or response body, which hold the code and the tokens.
+
+  // null when the gateway says there is no such account.
+  async account(id: number): Promise<GatewayAccountDetail | null> {
+    const path = `/api/v1/admin/accounts/${id}`;
+    const { status, body } = await this.keyed<GatewayAccountDetail>(path);
+    if (status === 404) return null;
+    const a = body.data;
+    if (status !== 200 || body.code !== 0 || !a || typeof a !== 'object' || typeof a.id !== 'number') {
+      throw new GatewayError(`${path}: status ${status} code ${body.code ?? '-'}`);
+    }
+    return a;
+  }
+
+  async generateAuthUrl(proxyId: number | null): Promise<{ authUrl: string; sessionId: string }> {
+    const path = '/api/v1/admin/accounts/generate-auth-url';
+    const { status, body } = await this.post<{ auth_url?: unknown; session_id?: unknown }>(path, withProxy({}, proxyId));
+    const d = body.data;
+    if (status !== 200 || body.code !== 0 || !d || typeof d.auth_url !== 'string' || typeof d.session_id !== 'string' || !d.session_id) {
+      throw new GatewayError(`${path}: status ${status} code ${body.code ?? '-'}`);
+    }
+    // The link is opened by the browser: accept nothing but a plain https URL.
+    let url: URL | null = null;
+    try {
+      url = new URL(d.auth_url);
+    } catch {
+      // handled below
+    }
+    if (url?.protocol !== 'https:') throw new GatewayError(`${path}: auth_url is not an https URL`);
+    return { authUrl: url.href, sessionId: d.session_id };
+  }
+
+  async exchangeCode(sessionId: string, code: string, proxyId: number | null): Promise<{ ok: true; tokens: OauthTokens } | GatewayRefusal> {
+    const { status, body } = await this.post<OauthTokens>(
+      '/api/v1/admin/accounts/exchange-code',
+      withProxy({ session_id: sessionId, code }, proxyId),
+    );
+    const d = body.data;
+    if (status !== 200 || body.code !== 0 || !d || typeof d !== 'object' || Array.isArray(d) || typeof d.access_token !== 'string' || !d.access_token) {
+      return refusal(status, body);
+    }
+    return { ok: true, tokens: d };
+  }
+
+  // The gateway requires an Idempotency-Key here; repeating a call with the same key cannot create a second account.
+  async createAccount(payload: Record<string, unknown>, idempotencyKey: string): Promise<{ ok: true; id: number; name: string | null } | GatewayRefusal> {
+    const { status, body } = await this.post<{ id?: unknown; name?: unknown }>('/api/v1/admin/accounts', payload, {
+      'idempotency-key': idempotencyKey,
+    });
+    // One refusal comes without the envelope: 409 { error: "mixed_channel_warning", message }.
+    // The gateway wants an admin to confirm that the groups mix accounts of different channels;
+    // that confirmation (`confirm_mixed_channel_risk`) is never sent from here.
+    if (status === 409 && (body as { error?: unknown }).error === 'mixed_channel_warning') {
+      return { ok: false, status, reason: MIXED_CHANNEL_WARNING };
+    }
+    const d = body.data;
+    if (status !== 200 || body.code !== 0 || !d || !Number.isSafeInteger(d.id) || (d.id as number) <= 0) return refusal(status, body);
+    return { ok: true, id: d.id as number, name: typeof d.name === 'string' ? d.name : null };
+  }
+}
+
+const withProxy = (payload: Record<string, unknown>, proxyId: number | null) => (proxyId === null ? payload : { ...payload, proxy_id: proxyId });
+
+function refusal(status: number, body: Envelope): GatewayRefusal {
+  const reason = typeof body.reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(body.reason) ? body.reason : '';
+  return { ok: false, status, reason };
 }
 
 function loginStep(

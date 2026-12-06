@@ -29,6 +29,16 @@ export function platformType(a) {
   return t ? `${platformLabel(a.platform)} / ${t}` : platformLabel(a.platform);
 }
 
+/** Accounts a newly added account can copy its settings from ("参照账号"): Anthropic OAuth accounts only. */
+export function templateCandidates(accounts) {
+  return (Array.isArray(accounts) ? accounts : [])
+    .filter((a) => a && a.platform === 'anthropic' && a.type === 'oauth')
+    .map((a) => ({ ...a, id: Number(a.id) }));
+}
+export function templateLabel(a) {
+  return `${a.name || '—'} · ${a.email || '无邮箱'}`;
+}
+
 export function bar(pct, extraClass = '') {
   const p = Math.max(0, Math.min(100, Number(pct) || 0));
   const fill = h('span');

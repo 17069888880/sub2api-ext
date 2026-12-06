@@ -42,6 +42,16 @@ function setUser(user) {
   document.getElementById('nav-members').hidden = user.role !== 'admin';
 }
 
+/** The login answer has only email and role; /api/me also says whether this user may add accounts. */
+async function withPermissions(user) {
+  if (typeof user.can_add_accounts === 'boolean') return user;
+  try {
+    return (await Api.me()).user || user;
+  } catch {
+    return user; // signed in all the same; the "添加账号" button appears after a reload
+  }
+}
+
 function route() {
   if (cleanup) { try { cleanup(); } catch { /* view teardown must not block navigation */ } cleanup = null; }
   let name = currentRoute();
@@ -65,7 +75,7 @@ function route() {
   mount(container);
   const ctx = {
     user: state.user,
-    onLogin: (user) => { setUser(user); go('accounts'); },
+    onLogin: async (user) => { setUser(await withPermissions(user)); go('accounts'); },
   };
   cleanup = r.render(container, ctx) || null;
 }
