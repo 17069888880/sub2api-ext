@@ -58,6 +58,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
   let testing = false; // a proxy test is running
   let testRun = 0; // a test result only counts for the proxy parts as they were when the test started
   let pasted = ''; // the text the proxy parts were last filled from
+  let proxyError = false; // the message on screen is about the proxy as entered
 
   const errorBox = h('div', { class: 'form-error', role: 'alert', hidden: true });
 
@@ -66,8 +67,8 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     h('option', { value: '', text: '加载中...' }));
   const templateState = h('div', { class: 'hint error', role: 'status' });
   // The proxy is never copied from the template: whoever adds the account enters one, or says "none".
-  const proxyOn = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-on', value: 'on', checked: true });
-  const proxyOff = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-off', value: 'off', 'aria-describedby': 'oauth-proxy-off-note' });
+  const proxyOn = h('input', { type: 'radio', class: 'seg-input', name: 'oauth-proxy-mode', id: 'oauth-proxy-on', value: 'on', checked: true });
+  const proxyOff = h('input', { type: 'radio', class: 'seg-input', name: 'oauth-proxy-mode', id: 'oauth-proxy-off', value: 'off', 'aria-describedby': 'oauth-proxy-off-note' });
   // One box to paste into; what is recognised lands in the fields below it, and the fields are what gets sent.
   const plain = { autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' };
   const pasteIn = h('textarea', {
@@ -96,12 +97,8 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
   );
   const proxyOffNote = h('div', { class: 'caution', id: 'oauth-proxy-off-note', hidden: true, text: '不使用代理时，这个账号的请求会从平台服务器直接发出。' });
   const step1 = h('div', {},
-    h('p', { class: 'lead', text: '添加一个 Claude 账号分三步：' }),
-    h('ol', { class: 'steps', id: 'add-acct-steps' },
-      h('li', { text: '填好下面的内容，点「生成授权链接」，然后打开授权页面。' }),
-      h('li', { text: '用要添加的 Claude 账号登录并同意授权，页面会显示一串授权码。' }),
-      h('li', { text: '把授权码粘贴回这里，点「完成添加」。' }),
-    ),
+    // The three steps are named at the top of the dialog; this says in one breath what each one asks of the person.
+    h('p', { class: 'lead', id: 'add-acct-steps', text: '先在这里生成授权链接，再用要添加的 Claude 账号登录并同意授权，最后把页面显示的授权码粘贴回来。' }),
     isAdmin && h('div', { class: 'field' },
       h('label', { for: 'oauth-template', text: '参照账号' }),
       templateSel,
@@ -110,9 +107,9 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     ),
     h('fieldset', { class: 'choice' },
       h('legend', { text: '代理' }),
-      h('div', { class: 'choice-opts' },
-        h('label', { for: 'oauth-proxy-on' }, proxyOn, '使用代理'),
-        h('label', { for: 'oauth-proxy-off' }, proxyOff, '不使用代理'),
+      h('div', { class: 'seg' },
+        h('label', { class: 'seg-item' }, proxyOn, h('span', { class: 'seg-text', text: '使用代理' })),
+        h('label', { class: 'seg-item' }, proxyOff, h('span', { class: 'seg-text', text: '不使用代理' })),
       ),
       proxyBox,
       proxyOffNote,
@@ -156,21 +153,34 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
   );
 
   /* ---------- frame ---------- */
+  // 1 2 3 at the top: where this is in the whole job. The second screen covers 2 and 3; it moves on to 3 once a code is in.
+  const stepItems = ['生成链接', '登录授权', '粘贴授权码'].map((text, i) => h('li', {}, h('span', { class: 'step-n', 'aria-hidden': 'true', text: String(i + 1) }), h('span', { text })));
+  const stepper = h('ol', { class: 'stepper', 'aria-label': '步骤' }, stepItems);
   const progress = h('div', { class: 'busy-note', role: 'status' });
   const cancelBtn = h('button', { type: 'button', class: 'btn', text: '取消' });
   const genBtn = h('button', { type: 'submit', class: 'btn btn-primary', text: '生成授权链接', 'aria-describedby': 'add-acct-steps' });
   const finishBtn = h('button', { type: 'button', class: 'btn btn-primary', text: '完成添加', hidden: true });
   const form = h('form', { novalidate: true },
     // Messages sit right above the buttons so they are in view on a phone after tapping one of them.
-    h('div', { class: 'dlg-body' }, h('h2', { id: 'add-acct-title', text: '添加账号' }), step1, step2, errorBox, progress),
+    h('div', { class: 'dlg-body' }, h('h2', { id: 'add-acct-title', text: '添加账号' }), stepper, step1, step2, errorBox, progress),
     h('div', { class: 'dlg-foot' }, cancelBtn, genBtn, finishBtn),
   );
   const dlg = h('dialog', { class: 'add-acct', 'aria-labelledby': 'add-acct-title' }, form);
 
-  function showError(msg) {
+  /** about: 'proxy' for a message that is about the proxy as entered; it goes away as soon as the proxy is changed. */
+  function showError(msg, about = '') {
     errorBox.textContent = msg || '';
     errorBox.hidden = !msg;
+    proxyError = Boolean(msg) && about === 'proxy';
     if (msg) errorBox.scrollIntoView({ block: 'nearest' });
+  }
+
+  function markStep() {
+    const at = step === 1 ? 0 : codeIn.value.trim() ? 2 : 1;
+    stepItems.forEach((li, i) => {
+      li.classList.toggle('done', i < at);
+      if (i === at) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+    });
   }
 
   function showStep(n) {
@@ -183,6 +193,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     // Only the visible button submits the form, so Enter in a field always means the current step.
     genBtn.type = n === 1 ? 'submit' : 'button';
     finishBtn.type = n === 2 ? 'submit' : 'button';
+    markStep();
   }
 
   /** Forget the current link and code (a new link is needed after this). */
@@ -196,6 +207,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     copyNote.textContent = '';
     codeIn.value = '';
     codeIn.removeAttribute('aria-invalid');
+    markStep();
   }
 
   /** Shows step 2's link for a flow from readFlow(): one just started, or one picked up from the pending list. */
@@ -207,7 +219,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
       // Kept current by the page's one-second ticker (dom.js); not a live region, so it is not read out every second.
       const leftEl = h('span', { class: 'mono', dataset: { until: String(flow.deadline), fmt: 'left' } });
       liveText(leftEl);
-      mount(validity, '链接将在 ', leftEl, ' 后失效。');
+      mount(validity, '链接将在 ', leftEl, '后失效。');
       expiryTimer = setTimeout(onExpired, Math.max(0, flow.deadline - Date.now()));
     } else {
       mount(validity, '链接过一段时间会失效，失效后重新生成即可。');
@@ -271,7 +283,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
       const entered = readProxy();
       if (entered.bad) {
         if (step === 1) pointAt(entered);
-        return showError(entered.bad.message);
+        return showError(entered.bad.message, 'proxy');
       }
       body.proxy = entered.proxy;
     } else {
@@ -289,8 +301,9 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
         return openLink;
       } catch (err) {
         if (err.status === 401) { close(); return null; } // session expired: the API handler already went to login
-        // A failed regeneration keeps the link that is still on screen.
-        showError(err.message);
+        // A failed regeneration keeps the link that is still on screen. A 400 with a proxy sent is
+        // about that proxy (its form, an internal address, or the server's own test of it).
+        showError(err.message, err.status === 400 && body.proxy ? 'proxy' : '');
         // For an admin a 409 means the chosen template cannot be used (any more): offer the list as it is now.
         if (isAdmin && step === 1 && err.status === 409) loadTemplates();
         // Anything else (a proxy that failed the server's own test included) leaves all entries as they are.
@@ -322,11 +335,12 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     el.classList.toggle('bad', kind === 'bad');
   }
 
-  /** Any change to the parts: the last test no longer says anything about them. */
+  /** Any change to the parts: the last test, and a message about the proxy as it was, no longer say anything about them. */
   function partsChanged() {
     testRun += 1;
     setNote(testResult, '');
     proxyFields.forEach((el) => el.removeAttribute('aria-invalid'));
+    if (proxyError) showError('');
   }
 
   pasteIn.addEventListener('input', (e) => {
@@ -334,7 +348,11 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     // Pasting always fills the parts again, the same text included; typing only when it changes the text.
     if (text === pasted && e.inputType !== 'insertFromPaste' && e.inputType !== 'insertFromDrop') return;
     pasted = text;
-    if (!text) return setNote(pasteNote, '');
+    if (!text) {
+      // An emptied box starts over: without this the next paste that names no protocol would inherit the last one's.
+      if (protoSel.value !== PROTOCOLS[0]) { protoSel.value = PROTOCOLS[0]; partsChanged(); }
+      return setNote(pasteNote, '');
+    }
     const p = parseProxy(text);
     if (!p) return setNote(pasteNote, '没认出来，请直接在下面填写', 'bad');
     if (p.protocol) protoSel.value = p.protocol;
@@ -442,12 +460,13 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     }
     generate(regenBtn);
   });
-  codeIn.addEventListener('input', () => codeIn.removeAttribute('aria-invalid'));
+  codeIn.addEventListener('input', () => { codeIn.removeAttribute('aria-invalid'); markStep(); });
   templateSel.addEventListener('change', () => { chosen = templateSel.value; templateSel.removeAttribute('aria-invalid'); });
   // What was entered stays in the (hidden) fields, so switching back to "使用代理" brings it back.
   const syncProxy = () => {
     proxyBox.hidden = !proxyOn.checked;
     proxyOffNote.hidden = proxyOn.checked;
+    if (proxyError) showError('');
   };
   proxyOn.addEventListener('change', syncProxy);
   proxyOff.addEventListener('change', syncProxy);
@@ -536,6 +555,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
   // Leaving the page (back button, session expiry) must not leave the dialog on top of another view.
   window.addEventListener('hashchange', close);
 
+  markStep();
   document.body.appendChild(dlg);
   dlg.showModal();
   if (resume) {
