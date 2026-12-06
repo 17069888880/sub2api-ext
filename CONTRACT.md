@@ -42,6 +42,13 @@ CREATE TABLE audit_log (
   action TEXT NOT NULL,                        -- login, login.denied, member.create, member.update, member.delete, accounts.assign
   detail TEXT NOT NULL DEFAULT ''
 );
+-- migrations/0004_snapshots.sql
+CREATE TABLE snapshots (
+  key TEXT PRIMARY KEY,                           -- 'accounts'
+  body TEXT NOT NULL,                             -- JSON { accounts, updated_at, usage_updated_at }, unmasked rows; '' until the first load finishes
+  updated_at INTEGER NOT NULL,                    -- ms; when the account list in body was fetched (0 = refresh on the next read)
+  refresh_started_at INTEGER NOT NULL DEFAULT 0   -- ms; lease so only one refresh runs at a time
+);
 ```
 
 ## Session
@@ -64,13 +71,17 @@ CREATE TABLE audit_log (
 | `POST /api/login` | anyone | `{ email, password, totp_code? }` | `200 { user: { email, role } }` + cookie; `401 {error}` bad credentials; `403 {error}` no access; `428 { error, need_totp: true }` when the gateway asks for a 2FA code |
 | `POST /api/logout` | any session | — | `200 { ok: true }`, clears cookie |
 | `GET /api/me` | any session | — | `200 { user: { email, role } }`; `401` when not logged in |
-| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], updated_at }` — a member gets only assigned accounts, masked; an admin gets all accounts, masked too |
+| `GET /api/accounts` | member, admin | — | `200 { accounts: AccountRow[], updated_at, usage_updated_at, refreshing }` — a member gets only assigned accounts, masked; an admin gets all accounts, masked too |
 | `GET /api/admin/members` | admin | — | `200 { members: Member[] }` |
 | `POST /api/admin/members` | admin | `{ email, note? }` | `200 { member }`; `409` if the email exists |
 | `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding? }` | `200 { member }` |
 | `DELETE /api/admin/members/:id` | admin | — | `200 { ok: true }` |
 | `PUT /api/admin/members/:id/accounts` | admin | `{ account_ids: number[] }` (replaces the whole set) | `200 { member }` |
-| `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[] }` — every gateway account, for the assignment picker |
+| `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
+
+Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
+the account list was fetched from the gateway, `usage_updated_at` the ISO time usage last arrived (`null` until it
+first does), and `refreshing: true` means a refresh is under way, so asking again in a few seconds may give newer data.
 
 ```ts
 type Window = { utilization: number | null; resets_at: string | null }; // utilization 0-100, null when unknown
@@ -108,9 +119,22 @@ Response envelope: `{ code, message, data }`.
 Scoped key permissions (one rule covering all accounts: every account type, `all_groups` + `include_ungrouped`):
 `accounts.read`, `accounts.identity.read`, `accounts.usage.read`; global: `ops.read`.
 
-Cache the merged gateway data for 30 s per isolate so many viewers do not multiply gateway calls
-(gateway limit: 240 requests/min per key).
-
 Status derivation (first match wins): gateway `status` = `error` → `error`; `status` not `active` → `disabled`;
 `temp_unschedulable_until` in the future → `temp_unschedulable`; `rate_limit_reset_at` in the future → `rate_limited`;
 `overload_until` in the future → `overloaded`; `schedulable` false → `paused`; else `active`.
+
+## Account snapshot (`src/snapshot.ts`)
+
+The merged gateway data is kept as one row in `snapshots`, so a request never waits for the gateway once a
+snapshot exists, and many viewers do not multiply gateway calls (gateway limit: 240 requests/min per key).
+
+- Row younger than 30 s: answered from it; `refreshing` is true only while a refresh still holds the lease.
+- Row older (or marked stale): answered from it at once with `refreshing: true`; if no lease is held, the request
+  takes it and refreshes in the background (`ctx.waitUntil`).
+- No row yet: the request takes the lease, waits for the account list and answers with it (usage `null`,
+  `refreshing: true`); usage follows in the background. If the list cannot be fetched the answer is `502`.
+- A refresh has two stages that each write the row by themselves: the list (accounts + concurrency, usage carried
+  over by account id) and usage. Accounts in a failed usage chunk keep the usage they had; a failed list stage
+  leaves the list as it was. Gateway calls of a refresh get 20 s each (login calls keep 10 s).
+- The lease (`refresh_started_at`) lasts 45 s, is released when the refresh ends, and is checked on every write, so
+  a refresh that outlived it cannot overwrite its successor.

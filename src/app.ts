@@ -1,6 +1,6 @@
 // Request pipeline and API routes.
 
-import { AccountCache, toAdminRow, toMemberRow } from './accounts.ts';
+import { settled, toAdminRow, toMemberRow } from './accounts.ts';
 import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
 import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
@@ -20,6 +20,7 @@ import {
   verifySession,
   type Session,
 } from './session.ts';
+import { SnapshotStore, type WaitUntil } from './snapshot.ts';
 
 export interface Env {
   DB: D1Database;
@@ -30,7 +31,8 @@ export interface Env {
   SESSION_SECRET: string;
 }
 
-export type AppDeps = { fetch?: FetchFn; now?: () => number; gatewayTimeoutMs?: number };
+// waitUntil: where background work goes when no ExecutionContext is passed (tests await it).
+export type AppDeps = { fetch?: FetchFn; now?: () => number; gatewayTimeoutMs?: number; refreshTimeoutMs?: number; waitUntil?: WaitUntil };
 
 type Ctx = {
   request: Request;
@@ -38,7 +40,8 @@ type Ctx = {
   db: Db;
   gw: GatewayClient;
   now: () => number;
-  cache: AccountCache;
+  snapshots: SnapshotStore;
+  waitUntil: WaitUntil;
   siteKey: { current: SiteKeyCache };
 };
 
@@ -251,15 +254,24 @@ const router = new Router<Ctx>()
     const { member } = await requireSession(ctx);
     const allowed = member ? new Set(await ctx.db.accountIds(member.id)) : null;
     // A member with nothing assigned needs no gateway data at all.
-    if (allowed && allowed.size === 0) return json({ accounts: [], updated_at: new Date(ctx.now()).toISOString() });
-    const snap = await ctx.cache.get(ctx.gw, ctx.now);
+    if (allowed && allowed.size === 0) {
+      return json({ accounts: [], updated_at: new Date(ctx.now()).toISOString(), usage_updated_at: null, refreshing: false });
+    }
+    const { snap, refreshing } = await ctx.snapshots.get(ctx.gw, ctx.now, ctx.waitUntil);
     const rows = allowed ? snap.accounts.filter((a) => allowed.has(a.id)) : snap.accounts;
-    return json({ accounts: rows.map(toMemberRow), updated_at: snap.updated_at });
+    const t = ctx.now();
+    return json({
+      accounts: rows.map((a) => toMemberRow(settled(a, t))),
+      updated_at: snap.updated_at,
+      usage_updated_at: snap.usage_updated_at,
+      refreshing,
+    });
   })
   .on('GET', '/api/admin/accounts', async (ctx) => {
     await requireAdmin(ctx);
-    const snap = await ctx.cache.get(ctx.gw, ctx.now);
-    return json({ accounts: snap.accounts.map(toAdminRow) });
+    const { snap, refreshing } = await ctx.snapshots.get(ctx.gw, ctx.now, ctx.waitUntil);
+    const t = ctx.now();
+    return json({ accounts: snap.accounts.map((a) => toAdminRow(settled(a, t))), updated_at: snap.updated_at, refreshing });
   })
   .on('GET', '/api/admin/members', async (ctx) => {
     await requireAdmin(ctx);
@@ -326,12 +338,11 @@ const router = new Router<Ctx>()
   });
 
 export function createApp(deps: AppDeps = {}) {
-  const cache = new AccountCache();
   const siteKey: { current: SiteKeyCache } = { current: null };
   const now = deps.now ?? (() => Date.now());
   const fetchFn: FetchFn = deps.fetch ?? ((input, init) => fetch(input, init));
 
-  return async function handle(request: Request, env: Env): Promise<Response> {
+  return async function handle(request: Request, env: Env, exec?: Pick<ExecutionContext, 'waitUntil'>): Promise<Response> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) {
       return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
@@ -351,7 +362,9 @@ export function createApp(deps: AppDeps = {}) {
         db: new Db(env.DB),
         gw: new GatewayClient(env.GATEWAY_BASE_URL, env.GATEWAY_ADMIN_KEY ?? '', fetchFn, deps.gatewayTimeoutMs),
         now,
-        cache,
+        snapshots: new SnapshotStore(env.DB, deps.refreshTimeoutMs),
+        // Without either, background work still runs; it just is not tied to the request's lifetime.
+        waitUntil: exec ? (p) => exec.waitUntil(p) : (deps.waitUntil ?? (() => {})),
         siteKey,
       };
       return await handler(ctx, params);

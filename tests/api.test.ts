@@ -108,6 +108,8 @@ test('member sees only assigned accounts, masked, without secrets', async () => 
   const t = withUsers();
   t.addMember('member@example.com', [10, 12, 999]);
   const { cookie } = await t.login('member@example.com', 'pw-member');
+  await t.call('GET', '/api/accounts', { cookie }); // first load: the list at once, usage in the background
+  await t.settle();
   const r = await t.call('GET', '/api/accounts', { cookie });
   assert.equal(r.status, 200);
   assert.deepEqual(r.body.accounts.map((a: { id: number }) => a.id), [10, 12]);
@@ -120,6 +122,8 @@ test('member sees only assigned accounts, masked, without secrets', async () => 
   assert.equal(r.body.accounts[1].email, null);
   assert.equal(r.body.accounts[1].capacity.current, null);
   assert.equal(typeof r.body.updated_at, 'string');
+  assert.equal(typeof r.body.usage_updated_at, 'string');
+  assert.equal(r.body.refreshing, false);
   const text = JSON.stringify(r.body);
   for (const leak of ['alpha-main', 'alpha@gmail.com', 'test-admin-key', 'credentials', 'extra']) assert.ok(!text.includes(leak), leak);
   // The admin key goes only to the gateway.
@@ -137,6 +141,8 @@ test('admin sees all accounts masked, and unmasked in the picker', async () => {
   assert.equal(r.body.accounts[0].name, 'al********');
   const p = await t.call('GET', '/api/admin/accounts', { cookie });
   assert.deepEqual(p.body.accounts[0], { id: 10, name: 'alpha-main', email: 'alpha@gmail.com', platform: 'anthropic', type: 'oauth', status: 'active' });
+  assert.deepEqual(Object.keys(p.body).sort(), ['accounts', 'refreshing', 'updated_at']);
+  await t.settle();
 });
 
 test('admin endpoints reject members and anonymous callers', async () => {
@@ -233,6 +239,7 @@ test('optional concurrency and usage failures degrade instead of failing', async
   const r = await t.call('GET', '/api/accounts', { cookie });
   assert.equal(r.status, 200);
   assert.ok(r.body.accounts.every((a: { capacity: { current: unknown } }) => a.capacity.current === null));
+  await t.settle();
 });
 
 test('paginates at 100 and batches usage in chunks of 100', async () => {
@@ -241,27 +248,12 @@ test('paginates at 100 and batches usage in chunks of 100', async () => {
   const { cookie } = await t.login('boss@example.com', 'pw-admin');
   const r = await t.call('GET', '/api/admin/accounts', { cookie });
   assert.equal(r.body.accounts.length, 250);
+  await t.settle(); // usage is fetched after the answer
   const pages = t.gw.calls.filter((c) => c.path.startsWith('/api/v1/admin/accounts?')).map((c) => c.path);
   assert.deepEqual(pages.sort(), [1, 2, 3].map((p) => `/api/v1/admin/accounts?page=${p}&page_size=100`));
   const batches = t.gw.calls.filter((c) => c.path === '/api/v1/admin/accounts/usage/batch');
   assert.deepEqual(batches.map((b) => (b.body as { account_ids: number[] }).account_ids.length).sort(), [100, 100, 50]);
   assert.ok(batches.every((b) => (b.body as { force: boolean }).force === false));
-});
-
-test('merged data is cached for 30 s', async () => {
-  let now = Date.now();
-  const t = setup({ now: () => now });
-  t.gw.users = [{ id: 1, email: 'boss@example.com', password: 'pw', role: 'admin' }];
-  t.gw.accounts = [account(1)];
-  const { cookie } = await t.login('boss@example.com', 'pw');
-  await Promise.all([t.call('GET', '/api/accounts', { cookie }), t.call('GET', '/api/admin/accounts', { cookie })]);
-  now += 29_000;
-  await t.call('GET', '/api/accounts', { cookie });
-  assert.equal(t.gw.count('/api/v1/admin/accounts?'), 1);
-  assert.equal(t.gw.count('/api/v1/admin/ops/concurrency'), 1);
-  now += 2_000;
-  await t.call('GET', '/api/accounts', { cookie });
-  assert.equal(t.gw.count('/api/v1/admin/accounts?'), 2);
 });
 
 test('logout clears the cookie; unknown routes are 404', async () => {

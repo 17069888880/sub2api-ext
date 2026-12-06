@@ -22,8 +22,9 @@ export type GatewayAccount = {
   rate_limit_reset_at?: string | null;
   overload_until?: string | null;
   temp_unschedulable_until?: string | null;
-  credentials?: { email?: string } | null;
-  extra?: { email?: string } | null;
+  // OpenAI accounts keep the address under `email`, Anthropic OAuth accounts under `email_address`.
+  credentials?: { email?: string; email_address?: string } | null;
+  extra?: { email?: string; email_address?: string } | null;
 };
 
 export type GatewayWindow = { utilization?: number; utilization_unknown?: boolean; resets_at?: string | null } | null;
@@ -48,6 +49,11 @@ export class GatewayClient {
     private readonly fetchFn: FetchFn,
     private readonly timeoutMs = 10_000,
   ) {}
+
+  // The same client with another per-call timeout: a background refresh can wait longer than a login.
+  withTimeout(timeoutMs: number): GatewayClient {
+    return new GatewayClient(this.baseUrl, this.adminKey, this.fetchFn, timeoutMs);
+  }
 
   private async call<T>(path: string, init: RequestInit = {}): Promise<{ status: number; body: Envelope<T> }> {
     let res: Response;
@@ -151,9 +157,11 @@ export class GatewayClient {
     return out;
   }
 
-  // Usage is decorative: a failed chunk leaves those accounts without usage instead of failing the page.
-  async usage(ids: number[]): Promise<Map<number, GatewayUsage>> {
+  // Usage is decorative: a failed chunk never fails the caller. Its ids come back in `failed`, so
+  // those accounts can keep the usage they already had.
+  async usage(ids: number[]): Promise<{ usage: Map<number, GatewayUsage>; failed: Set<number> }> {
     const out = new Map<number, GatewayUsage>();
+    const failed = new Set<number>();
     const chunks: number[][] = [];
     for (let i = 0; i < ids.length; i += USAGE_CHUNK) chunks.push(ids.slice(i, i + USAGE_CHUNK));
     await Promise.all(
@@ -166,11 +174,11 @@ export class GatewayClient {
           });
           for (const [id, u] of Object.entries(data.usage ?? {})) if (u && typeof u === 'object') out.set(Number(id), u);
         } catch {
-          // leave these accounts without usage
+          for (const id of chunk) failed.add(id);
         }
       }),
     );
-    return out;
+    return { usage: out, failed };
   }
 
   // Returns null when ops monitoring is unavailable or disabled; capacity.current is then unknown.

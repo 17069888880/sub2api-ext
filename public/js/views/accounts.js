@@ -3,6 +3,11 @@ import { h, mount, toast, withBusy, toMs, liveText } from '../dom.js';
 import { platformType, statusBadge, onOff, capacity, usageWindows } from '../format.js';
 
 const REFRESH_MS = 30_000;
+// The server answers from its stored snapshot and refreshes it behind the answer; while it says
+// so, ask again soon instead of waiting for the next regular refresh.
+const POLL_MS = 3000;
+const MAX_POLLS = 10; // in a row; after that a gateway that stays down is left to the regular refresh
+const USAGE_STALE_MS = 2 * 60_000;
 const COLUMNS = ['名称', '邮箱', '平台/类型', '容量', '状态', '调度', '用量窗口'];
 
 export function renderAccounts(container, ctx) {
@@ -11,8 +16,13 @@ export function renderAccounts(container, ctx) {
   let loadedOnce = false;
   let failStreak = 0;
   let timer = null;
+  let polls = 0; // follow-up requests made in a row that were still answered "refreshing"
+  let pollTimer = null;
+  let snapshotAt = null; // updated_at of the previous answer
 
   const updated = h('span', { class: 'page-meta', 'aria-live': 'off' });
+  const updating = h('span', { class: 'page-meta', hidden: true, text: '正在更新…' });
+  const usageNote = h('p', { class: 'page-note', hidden: true });
   const refreshBtn = h('button', { type: 'button', class: 'btn btn-sm', text: '刷新' });
   const body = h('div', {}, h('div', { class: 'card empty', text: '加载中...' }));
 
@@ -20,8 +30,10 @@ export function renderAccounts(container, ctx) {
     h('div', { class: 'page-head' },
       h('h1', { text: ctx.user.role === 'admin' ? '全部账号' : '我的账号' }),
       updated,
+      updating,
       refreshBtn,
     ),
+    usageNote,
     body,
   );
 
@@ -32,7 +44,20 @@ export function renderAccounts(container, ctx) {
     liveText(updated);
   }
 
-  function renderTable(accounts) {
+  // Usage is fetched after the list and can lag behind it; say so once it is clearly old.
+  function setUsageNote(accounts, usageAt) {
+    const ms = toMs(usageAt);
+    const show = accounts.length > 0 && (ms ? Date.now() - ms > USAGE_STALE_MS : accounts.some((a) => a.usage));
+    usageNote.hidden = !show;
+    delete usageNote.dataset.since;
+    if (!show) return;
+    if (!ms) { usageNote.textContent = '用量数据可能不是最新'; return; }
+    usageNote.dataset.since = String(ms);
+    usageNote.dataset.prefix = '用量数据更新于 ';
+    liveText(usageNote);
+  }
+
+  function renderTable(accounts, usagePending) {
     if (!accounts.length) {
       mount(body, h('div', { class: 'card empty' },
         h('div', { class: 'empty-title', text: ctx.user.role === 'admin' ? '暂无账号' : '管理员还没有给你分配账号' }),
@@ -47,7 +72,7 @@ export function renderAccounts(container, ctx) {
       h('td', { 'data-label': COLUMNS[3] }, capacity(a.capacity)),
       h('td', { 'data-label': COLUMNS[4] }, statusBadge(a.status, a.status_until)),
       h('td', { 'data-label': COLUMNS[5] }, onOff(!!a.schedulable)),
-      h('td', { 'data-label': COLUMNS[6] }, usageWindows(a.usage)),
+      h('td', { 'data-label': COLUMNS[6] }, usageWindows(a.usage, usagePending)),
     ));
     mount(body, h('div', { class: 'card table-wrap' },
       h('table', { class: 'data stack' },
@@ -67,6 +92,8 @@ export function renderAccounts(container, ctx) {
   }
 
   async function doLoad({ manual = false } = {}) {
+    clearTimeout(pollTimer); // any request replaces a follow-up that was still waiting
+    if (manual) polls = 0;
     try {
       const data = await Api.accounts();
       if (!alive) return;
@@ -74,13 +101,27 @@ export function renderAccounts(container, ctx) {
       lastFetch = Date.now();
       failStreak = 0;
       loadedOnce = true;
-      renderTable(accounts);
+      // The count starts over when the refresh is done or has at least produced a newer list;
+      // while neither happens (gateway down), the follow-ups stop after MAX_POLLS.
+      if (data.refreshing !== true || data.updated_at !== snapshotAt) polls = 0;
+      snapshotAt = data.updated_at;
+      const again = data.refreshing === true && polls < MAX_POLLS;
+      // "加载中…" only before usage has arrived for the first time: accounts that simply have no
+      // usage would otherwise flip to it during every background refresh.
+      renderTable(accounts, again && !data.usage_updated_at);
       setUpdated(toMs(data.updated_at) || lastFetch, false);
+      setUsageNote(accounts, data.usage_updated_at);
+      updating.hidden = !again;
+      if (again) {
+        polls += 1;
+        pollTimer = setTimeout(() => load(), POLL_MS);
+      }
       if (manual) toast(`已刷新，共 ${accounts.length} 个账号。`, 'success');
     } catch (err) {
       if (!alive || err.status === 401) return;
       lastFetch = Date.now(); // wait a full interval before the next automatic try
       failStreak += 1;
+      updating.hidden = true;
       if (!loadedOnce) {
         mount(body, h('div', { class: 'card load-error' },
           h('p', { text: `账号列表加载失败：${err.message}` }),
@@ -110,6 +151,7 @@ export function renderAccounts(container, ctx) {
   return () => {
     alive = false;
     clearInterval(timer);
+    clearTimeout(pollTimer);
     document.removeEventListener('visibilitychange', onVisibility);
   };
 }
