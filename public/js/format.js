@@ -101,6 +101,7 @@ const WINDOWS = [
   ['five_hour', '5 小时'],
   ['seven_day', '7 天'],
   ['seven_day_sonnet', '7 天 Sonnet'],
+  ['seven_day_fable', '7 天 Fable'],
   ['thirty_day', '30 天'],
 ];
 

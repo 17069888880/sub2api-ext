@@ -44,7 +44,7 @@ const test = (name: string, fn: () => Promise<void> | void) => nodeTest(name, { 
 
 const isCreate = (path: string, method: string) => path === GW_ACCOUNTS && method === 'POST';
 const isList = (path: string, method: string) => path === GW_ACCOUNTS && method === 'GET';
-const NEW_ACCOUNT = { account: { id: 1000, name: NEW_NAME_MASKED, email: 'Ne***@claude.test' } };
+const NEW_ACCOUNT = { account: { id: 1000, name: NEW_NAME_MASKED, email: 'Ne***@c***.test' } };
 const added = (t: ReturnType<typeof world>) => t.gw.accounts.filter((a) => (a.id as number) >= 1000);
 const links = (t: ReturnType<typeof world>) => t.rows('SELECT member_id, account_id, source FROM member_accounts ORDER BY member_id, account_id');
 
@@ -439,7 +439,7 @@ test('the same flow submitted again: "still at work" while it runs, the first an
 
   slow.open();
   const done = await first;
-  assert.deepEqual([done.status, done.body], [200, { account: { id: 1000, name: 'my********', email: 'Ne***@claude.test' } }]);
+  assert.deepEqual([done.status, done.body], [200, { account: { id: 1000, name: 'my********', email: 'Ne***@c***.test' } }]);
   await t.settle();
 
   // After it went through: the same answer, whatever is pasted; nothing happens a second time.

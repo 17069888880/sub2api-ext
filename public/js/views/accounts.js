@@ -1,7 +1,7 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, liveText, icon } from '../dom.js';
 import { platformLabel, typeLabel, platformType, statusBadge, statusBucket, badge, onOff, capacity, usageMeters, groupChips } from '../format.js';
-import { segmented } from '../controls.js';
+import { segmented, menuButton } from '../controls.js';
 import { confirmDialog } from '../confirm.js';
 import { openAddAccountDialog, readFlow } from './add-account.js';
 
@@ -49,7 +49,10 @@ export function renderAccounts(container, ctx) {
   let polls = 0; // follow-up requests made in a row that were still answered "refreshing"
   let pollTimer = null;
   let snapshotAt = null; // updated_at of the previous answer
-  let data = null; // { accounts, groups, usagePending } of the last good answer; null until the first one
+  let data = null; // { accounts, groups, usagePending, revealed } of the last good answer; null until the first one
+  // Admins only: ask the server for names and emails in full. A plain variable on purpose: every load
+  // of the page starts masked again (the screen may be shared), nothing remembers the choice.
+  let reveal = false;
   let pending = []; // authorizations this user started and can still finish
   const filter = readFilter();
   const opened = new Set(); // phone layout: accounts whose "详情" is open, kept across redraws
@@ -63,15 +66,43 @@ export function renderAccounts(container, ctx) {
   const addBtn = canAdd ? h('button', { type: 'button', class: 'btn btn-primary', text: '添加账号', onclick: () => openDialog() }) : null;
   const tiles = h('div', { class: 'tiles' });
   const pendingBox = h('section', { class: 'card pending', 'aria-label': '待授权', hidden: true });
+  // The group filter has two shapes: segments while the groups are few, one dropdown once they are
+  // many (CSS picks by the class set in draw() and by the width of the screen).
+  let groupItems = []; // [{ value, text, count }] as last drawn; both shapes are filled from it
   const groupSeg = segmented({ label: '按分组筛选', options: [{ value: '', text: '全部' }], value: '', onChange: (v) => setFilter({ group: v === '' ? null : Number(v) }) });
+  const groupText = h('span', { class: 'group-menu-text' });
+  const groupMenu = menuButton({
+    label: '按分组筛选',
+    trigger: h('button', { type: 'button', class: 'btn group-menu' }, groupText, icon('chevron')),
+    align: 'start',
+    search: () => (groupItems.length - 1 > 8 ? '搜索分组' : ''),
+    items: () => groupItems.map((g) => ({ text: g.text, count: g.count, checked: g.value === (filter.group === null ? '' : String(filter.group)), onSelect: () => setFilter({ group: g.value === '' ? null : Number(g.value) }) })),
+  });
+  // The eye, twice: in the 名称 column header of the table, and beside the search field where the list is cards.
+  const eyes = new Set();
+  function eyeButton(cls, act) {
+    const btn = h('button', { type: 'button', class: `btn btn-icon eye ${cls}`, dataset: { act }, onclick: toggleReveal });
+    paintEye(btn);
+    return btn;
+  }
+  function paintEye(btn) {
+    // The label says what pressing does; the icon shows how things are (struck through: masked).
+    const says = reveal ? '隐藏名称和邮箱' : '显示完整名称和邮箱';
+    btn.setAttribute('aria-pressed', String(reveal));
+    btn.setAttribute('aria-label', says);
+    btn.title = says;
+    mount(btn, icon(reveal ? 'eye' : 'eye-off'));
+  }
+  const barEye = isAdmin ? eyeButton('eye-bar', 'reveal-bar') : null;
   const statusSeg = segmented({ label: '按状态筛选', options: BUCKETS.map(([value, text]) => ({ value, text })), value: filter.status, onChange: (v) => setFilter({ status: v }) });
   const search = h('input', { class: 'input search', type: 'search', placeholder: '搜索名称、邮箱、平台', 'aria-label': '搜索账号', autocomplete: 'off', value: filter.q });
   const total = h('span', { class: 'filters-count mono', 'aria-live': 'polite' });
   const clearBtn = h('button', { type: 'button', class: 'link-btn', text: '清除筛选', hidden: true, onclick: () => clearFilter(true) });
   const filters = h('div', { class: 'filters', role: 'search', 'aria-label': '筛选账号' },
-    h('div', { class: 'filters-group', hidden: true }, groupSeg.el),
+    h('div', { class: 'filters-group', hidden: true }, groupSeg.el, groupMenu.el),
     statusSeg.el,
     h('label', { class: 'search-wrap' }, icon('search'), search),
+    barEye,
     h('div', { class: 'filters-end' }, total, clearBtn),
   );
   const list = h('div', { class: 'list' });
@@ -130,11 +161,24 @@ export function renderAccounts(container, ctx) {
   }
 
   const inGroup = (a) => filter.group === null || (Array.isArray(a.group_ids) && a.group_ids.includes(filter.group));
+  /** Full names are on hand but must not show: the eye was just closed and the masked rows are not here yet. */
+  const blanked = () => Boolean(data && data.revealed && !reveal);
   function matches(a) {
     if (filter.status && statusBucket(a.status) !== filter.status) return false;
     if (!filter.q) return true;
     const q = filter.q.toLowerCase();
-    return [a.name, a.email, a.platform, a.type, platformType(a)].some((v) => v && String(v).toLowerCase().includes(q));
+    // the search matches what is shown: masked text while masked, nothing of the names while they are blanked
+    const shown = blanked() ? [] : [a.name, a.email];
+    return [...shown, a.platform, a.type, platformType(a)].some((v) => v && String(v).toLowerCase().includes(q));
+  }
+
+  function toggleReveal() {
+    reveal = !reveal;
+    eyes.forEach(paintEye);
+    draw(); // closing the eye blanks the full names at once, before the masked rows arrive
+    // A request already on its way answers for the old setting and is dropped (see doLoad): ask again after it.
+    const again = () => load({ manual: true });
+    (inflight || Promise.resolve()).then(again, again);
   }
 
   /* ---------- pending authorizations ---------- */
@@ -221,13 +265,15 @@ export function renderAccounts(container, ctx) {
     const open = opened.has(a.id);
     const more = h('button', { type: 'button', class: 'acct-more', 'aria-expanded': String(open), 'aria-controls': id, dataset: { act: `more:${a.id}` } }, '详情', icon('chevron'));
     const row = h('div', { class: `acct${open ? ' open' : ''}`, role: 'row' },
-      h('div', { class: 'c-name', role: 'cell' },
-        h('span', { class: 'acct-name' },
-          h('span', { class: 'cell-name', text: a.name || '—' }),
-          !isAdmin && a.origin === 'authorized' && h('span', { class: 'tag', title: '这个账号是你自己添加的', text: '我添加的' }),
-        ),
-        h('span', { class: 'acct-email', text: a.email || '无邮箱' }),
-      ),
+      h('div', { class: 'c-name', role: 'cell' }, blanked()
+        ? [h('span', { class: 'skel skel-name' }), h('span', { class: 'skel skel-sub' }), h('span', { class: 'sr-only', text: '正在隐藏名称和邮箱…' })]
+        : [
+          h('span', { class: 'acct-name' },
+            h('span', { class: 'cell-name', text: a.name || '—' }),
+            !isAdmin && a.origin === 'authorized' && h('span', { class: 'tag', title: '这个账号是你自己添加的', text: '我添加的' }),
+          ),
+          h('span', { class: 'acct-email', text: a.email || '无邮箱' }),
+        ]),
       h('div', { class: 'c-status', role: 'cell' }, statusBadge(a.status, a.status_until)),
       h('div', { class: 'c-usage', role: 'cell' }, usageMeters(a.usage, data.usagePending)),
       h('div', { class: 'c-more' }, more),
@@ -247,8 +293,15 @@ export function renderAccounts(container, ctx) {
     return row;
   }
 
-  const headRow = (showGroups) => h('div', { class: 'acct-head', role: 'row' },
-    COLUMNS.filter(([key]) => showGroups || key !== 'groups').map(([key, text]) => h('span', { role: 'columnheader', class: `c-${key}`, text })));
+  function headRow(showGroups) {
+    // The header row is rebuilt with the list; the eye in it replaces the one of the previous row.
+    eyes.clear();
+    if (barEye) eyes.add(barEye);
+    const headEye = isAdmin ? eyeButton('eye-head', 'reveal-head') : null;
+    if (headEye) eyes.add(headEye);
+    return h('div', { class: 'acct-head', role: 'row' },
+      COLUMNS.filter(([key]) => showGroups || key !== 'groups').map(([key, text]) => h('span', { role: 'columnheader', class: `c-${key}` }, text, key === 'name' && headEye)));
+  }
 
   function emptyState(title, text, action) {
     return h('div', { class: 'card empty' }, h('div', { class: 'empty-title', text: title }), text && h('div', { text }), action && h('div', { class: 'empty-action' }, action));
@@ -287,11 +340,14 @@ export function renderAccounts(container, ctx) {
     mount(pendingBox, h('h2', { class: 'card-title', text: '待授权' }), h('ul', { class: 'pending-list' }, pending.map(pendingRow)));
 
     filters.hidden = accounts.length === 0;
-    groupSeg.el.parentNode.hidden = !showGroups;
-    groupSeg.update(
-      [{ value: '', text: '全部', count: accounts.length }, ...groups.map((g) => ({ value: String(g.id), text: g.name, count: accounts.filter((a) => (a.group_ids || []).includes(g.id)).length }))],
-      filter.group === null ? '' : String(filter.group),
-    );
+    groupItems = [{ value: '', text: '全部', count: accounts.length }, ...groups.map((g) => ({ value: String(g.id), text: g.name, count: accounts.filter((a) => (a.group_ids || []).includes(g.id)).length }))];
+    const groupBox = groupSeg.el.parentNode;
+    groupBox.hidden = !showGroups;
+    // up to four groups: segments; five or more: the dropdown; exactly four: segments, but the dropdown on a phone
+    groupBox.classList.toggle('many', groups.length >= 5);
+    groupBox.classList.toggle('some', groups.length === 4);
+    groupSeg.update(groupItems, filter.group === null ? '' : String(filter.group));
+    groupText.textContent = `分组：${filter.group === null ? '全部' : byId.get(filter.group)}`;
     statusSeg.update(BUCKETS.map(([value, text]) => ({ value, text })), filter.status);
     const rows = scoped.filter(matches);
     total.textContent = `共 ${rows.length} 个`;
@@ -330,9 +386,13 @@ export function renderAccounts(container, ctx) {
   async function doLoad({ manual = false } = {}) {
     clearTimeout(pollTimer); // any request replaces a follow-up that was still waiting
     if (manual) polls = 0;
+    const asked = reveal;
     try {
-      const [res] = await Promise.all([Api.accounts(), loadPending()]);
+      const [res] = await Promise.all([Api.accounts(asked), loadPending()]);
       if (!alive) return;
+      // The eye was pressed while this was on its way: these rows are masked the other way. Pressing
+      // it has already queued the request that will be shown.
+      if (asked !== reveal) return;
       const accounts = Array.isArray(res.accounts) ? res.accounts : [];
       const groups = (Array.isArray(res.groups) ? res.groups : []).filter((g) => g && Number.isSafeInteger(g.id) && typeof g.name === 'string');
       lastFetch = Date.now();
@@ -344,7 +404,7 @@ export function renderAccounts(container, ctx) {
       const again = res.refreshing === true && polls < MAX_POLLS;
       // "加载中…" only before usage has arrived for the first time: accounts that simply have no
       // usage would otherwise flip to it during every background refresh.
-      data = { accounts, groups, usagePending: again && !res.usage_updated_at };
+      data = { accounts, groups, usagePending: again && !res.usage_updated_at, revealed: asked };
       draw();
       setUpdated(toMs(res.updated_at) || lastFetch, false);
       setUsageNote(accounts, res.usage_updated_at);
@@ -354,7 +414,7 @@ export function renderAccounts(container, ctx) {
         pollTimer = setTimeout(() => load(), POLL_MS);
       }
     } catch (err) {
-      if (!alive || err.status === 401) return;
+      if (!alive || err.status === 401 || asked !== reveal) return;
       lastFetch = Date.now(); // wait a full interval before the next automatic try
       failStreak += 1;
       updating.hidden = true;
@@ -397,6 +457,7 @@ export function renderAccounts(container, ctx) {
     sizer.disconnect();
     container.style.removeProperty('--filters-h');
     document.removeEventListener('visibilitychange', onVisibility);
+    groupMenu.close();
     dialogs.forEach((d) => { if (d.open) d.close(); }); // the add-account dialog closes itself when the page is left
   };
 }

@@ -115,7 +115,7 @@ test('member sees only assigned accounts, masked, without secrets', async () => 
   assert.deepEqual(r.body.accounts.map((a: { id: number }) => a.id), [10, 12]);
   const a10 = r.body.accounts[0];
   assert.equal(a10.name, 'al********');
-  assert.equal(a10.email, 'al***@gmail.com');
+  assert.equal(a10.email, 'al***@g***.com');
   assert.deepEqual(a10.capacity, { current: 1, max: 5 });
   assert.equal(a10.status, 'active');
   assert.deepEqual(a10.usage, { five_hour: { utilization: 12, resets_at: '2026-12-01T05:00:00Z' } });
@@ -510,4 +510,50 @@ test('robustness: bad ids, bad encoding, oversized bodies, account caps', async 
   const tooMany = await t.call('PUT', `/api/admin/members/${id}/accounts`, { cookie, body: { account_ids: [...many, 1001] } });
   assert.equal(tooMany.status, 400);
   assert.equal(t.sql.prepare('SELECT COUNT(*) AS n FROM member_accounts').get()!.n, 1000);
+});
+
+test('reveal=1 gives an admin full names and emails; a member stays masked whatever they send', async () => {
+  const t = withUsers();
+  t.addMember('member@example.com', [10]);
+  const admin = await t.login('boss@example.com', 'pw-admin');
+  await t.call('GET', '/api/accounts', { cookie: admin.cookie });
+  await t.settle();
+
+  const masked = await t.call('GET', '/api/accounts', { cookie: admin.cookie });
+  assert.deepEqual([masked.body.accounts[0].name, masked.body.accounts[0].email], ['al********', 'al***@g***.com'], 'masked by default, for an admin too');
+  const full = await t.call('GET', '/api/accounts?reveal=1', { cookie: admin.cookie });
+  assert.equal(full.status, 200, 'reveal answers');
+  assert.deepEqual([full.body.accounts[0].name, full.body.accounts[0].email], ['alpha-main', 'alpha@gmail.com'], 'in full for the admin');
+  assert.deepEqual(Object.keys(full.body.accounts[0]).sort(), Object.keys(masked.body.accounts[0]).sort(), 'same row shape either way');
+  for (const other of ['reveal=0', 'reveal=true', 'reveal=', 'show=1']) {
+    const r = await t.call('GET', `/api/accounts?${other}`, { cookie: admin.cookie });
+    assert.equal(r.body.accounts[0].name, 'al********', `${other} does not reveal`);
+  }
+
+  const member = await t.login('member@example.com', 'pw-member');
+  const m = await t.call('GET', '/api/accounts?reveal=1', { cookie: member.cookie });
+  assert.equal(m.status, 200, 'the member is answered');
+  assert.deepEqual(m.body.accounts.map((a: { name: string; email: string }) => [a.name, a.email]), [['al********', 'al***@g***.com']], 'a member is never shown the full values');
+  assert.ok(!JSON.stringify(m.body).includes('alpha'), 'nothing unmasked anywhere in the member answer');
+});
+
+test('the Fable 7-day window is passed on with the other usage windows, in display order', async () => {
+  const t = withUsers();
+  t.gw.usage = {
+    10: {
+      thirty_day: { utilization: 5, resets_at: '2026-12-20T00:00:00Z' },
+      seven_day_fable: { utilization: 61, resets_at: '2026-12-05T00:00:00Z' },
+      seven_day_sonnet: { utilization: 30, resets_at: '2026-12-05T00:00:00Z' },
+      five_hour: { utilization: 12, resets_at: '2026-12-01T05:00:00Z' },
+      seven_day: { utilization: 40, resets_at: '2026-12-05T00:00:00Z' },
+      gemini_pro_daily: { utilization: 1 },
+    },
+  };
+  const admin = await t.login('boss@example.com', 'pw-admin');
+  await t.call('GET', '/api/accounts', { cookie: admin.cookie });
+  await t.settle();
+  const r = await t.call('GET', '/api/accounts', { cookie: admin.cookie });
+  const usage = r.body.accounts.find((a: { id: number }) => a.id === 10).usage;
+  assert.deepEqual(Object.keys(usage), ['five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_fable', 'thirty_day'], 'the five windows, ordered for display');
+  assert.deepEqual(usage.seven_day_fable, { utilization: 61, resets_at: '2026-12-05T00:00:00Z' }, 'the Fable window as the gateway reported it');
 });

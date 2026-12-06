@@ -66,7 +66,8 @@ export const Api = {
   login: (body) => api('POST', '/api/login', body, { auth401: false }),
   logout: () => api('POST', '/api/logout'),
   me: () => api('GET', '/api/me', undefined, { auth401: false }),
-  accounts: () => api('GET', '/api/accounts'),
+  /** reveal: ask for names and emails in full. Only an admin gets them; the page sends it for no one else. */
+  accounts: (reveal = false) => api('GET', reveal ? '/api/accounts?reveal=1' : '/api/accounts'),
   members: () => api('GET', '/api/admin/members'),
   createMember: (email, note) => api('POST', '/api/admin/members', { email, note }),
   updateMember: (id, patch) => api('PUT', `/api/admin/members/${encodeURIComponent(id)}`, patch),

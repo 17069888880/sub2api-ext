@@ -134,7 +134,7 @@ test('an allowed member adds an account: settings come from the template and the
 
   const f = await t.finish(m.cookie, { flow_id: s.body.flow_id, code: `  ${CODE}\n` });
   assert.equal(f.status, 200);
-  assert.deepEqual(f.body, { account: { id: 1000, name: 'Ne' + '*'.repeat(NEW_EMAIL.length - 2), email: 'Ne***@claude.test' } });
+  assert.deepEqual(f.body, { account: { id: 1000, name: 'Ne' + '*'.repeat(NEW_EMAIL.length - 2), email: 'Ne***@c***.test' } });
 
   // The three gateway steps, through the same proxy.
   assert.deepEqual(t.gwCalls('POST', GW_EXCHANGE).map((c) => c.body), [{ session_id: 'gw-session-SECRET-1', code: CODE, proxy_id: 500 }]);
@@ -209,7 +209,7 @@ test('an admin adds an account with a template of their choice; nothing is linke
   assert.deepEqual(t.gwCalls('POST', GW_LINK).map((c) => c.body), [{}]);
   const f = await t.finish(admin, { flow_id: s.body.flow_id, code: CODE, name: '  团队共享 3 号  ' });
   assert.equal(f.status, 200);
-  assert.deepEqual(f.body, { account: { id: 1000, name: '团队******', email: 'Ne***@claude.test' } });
+  assert.deepEqual(f.body, { account: { id: 1000, name: '团队******', email: 'Ne***@c***.test' } });
   assert.deepEqual(t.gwCalls('POST', GW_EXCHANGE)[0].body, { session_id: 'gw-session-SECRET-1', code: CODE });
   assert.deepEqual(t.gwCalls('POST', GW_ACCOUNTS)[0].body, {
     name: '团队共享 3 号',
@@ -933,7 +933,7 @@ test('a new account is in its owner\'s list at once, before the gateway could be
   const row = after.body.accounts[1];
   assert.deepEqual(
     [row.name, row.email, row.platform, row.type, row.status, row.capacity, row.usage],
-    [done.body.account.name, 'Ne***@claude.test', 'anthropic', 'oauth', 'active', { current: null, max: 3 }, null],
+    [done.body.account.name, 'Ne***@c***.test', 'anthropic', 'oauth', 'active', { current: null, max: 3 }, null],
   );
   assert.deepEqual(row.group_ids, [2, 5], 'the row is in the groups of the template, each once and in order');
   assert.deepEqual(after.body.groups, [{ id: 5, name: 'five' }, { id: 9, name: 'nine' }, { id: 2, name: 'two' }], 'and the member is now told their names');

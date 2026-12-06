@@ -1,6 +1,6 @@
 // Request pipeline and API routes.
 
-import { groupsOf, settled, toAdminRow, toMemberRow, type MergedAccount } from './accounts.ts';
+import { groupsOf, settled, toAdminRow, toMemberRow, toRevealedRow, type MergedAccount } from './accounts.ts';
 import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
 import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
@@ -278,6 +278,10 @@ const router = new Router<Ctx>()
   .on('GET', '/api/accounts', async (ctx) => {
     const { member } = await requireSession(ctx);
     const allowed = member ? await ctx.db.accountOrigins(member.id) : null;
+    // Masking exists to keep names and emails from members. An admin may switch it off for
+    // their own view (they can read the same values at /api/admin/accounts anyway); for a
+    // member the parameter is ignored.
+    const reveal = member === null && new URL(ctx.request.url).searchParams.get('reveal') === '1';
     // A member with nothing assigned needs no gateway data at all.
     if (allowed && allowed.size === 0) {
       return json({ accounts: [], groups: [], updated_at: new Date(ctx.now()).toISOString(), usage_updated_at: null, refreshing: false });
@@ -286,7 +290,7 @@ const router = new Router<Ctx>()
     const rows = allowed ? snap.accounts.filter((a) => allowed.has(a.id)) : snap.accounts;
     const t = ctx.now();
     return json({
-      accounts: rows.map((a) => ({ ...toMemberRow(settled(a, t)), origin: allowed?.get(a.id) ?? 'assigned' })),
+      accounts: rows.map((a) => ({ ...(reveal ? toRevealedRow : toMemberRow)(settled(a, t)), origin: allowed?.get(a.id) ?? 'assigned' })),
       // Taken from the rows of this answer, not from the snapshot as a whole: see groupsOf.
       groups: groupsOf(rows, snap.groups),
       updated_at: snap.updated_at,
