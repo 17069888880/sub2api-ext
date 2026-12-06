@@ -335,3 +335,12 @@ select.tpl-select { width: 200px; min-height: 32px; font-size: 13px; }
   table.data.stack.wide .row-actions { justify-content: flex-start; }
   select.tpl-select { width: 100%; max-width: 360px; min-width: 0; }
 }
+
+/* add-account dialog: the proxy choice */
+.choice { border: 0; margin: 0 0 14px; padding: 0; min-width: 0; }
+.choice legend { padding: 0; margin-bottom: 4px; font-weight: 500; font-size: 13px; }
+.choice-opts { display: flex; flex-wrap: wrap; gap: 2px 20px; margin-bottom: 6px; }
+.choice-opts label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; cursor: pointer; }
+.choice-opts input { width: 16px; height: 16px; margin: 0; accent-color: var(--primary); }
+.choice .field { margin-bottom: 0; }
+.caution { padding: 8px 10px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }

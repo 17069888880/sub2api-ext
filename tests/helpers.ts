@@ -125,6 +125,10 @@ export class FakeGateway {
   nextAccountId = 1000;
   failPath: string | null = null; // a network failure on this exact path
   hangPath: string | null = null; // never answers on this exact path, until the caller's timeout aborts
+  // Proxies, also for OAUTH_KEY only: the list gives every proxy with its password, like the real one.
+  proxies: Record<string, unknown>[] = [];
+  nextProxyId = 500;
+  proxyCreateStatus: number | null = null; // creating a proxy is answered with this status
   private sessionSeq = 0;
 
   fetch: FetchFn = async (input, init = {}) => {
@@ -185,8 +189,26 @@ export class FakeGateway {
       return ok({ items, total: all.length, page, page_size: size, pages: Math.max(1, Math.ceil(all.length / size)) });
     }
     // The read key may only read lists, usage and concurrency; the OAuth key is not used for the last two.
-    const oauthPath = p === '/api/v1/admin/accounts' || /^\/api\/v1\/admin\/accounts\/(\d+|generate-auth-url|exchange-code)$/.test(p);
+    const oauthPath =
+      p === '/api/v1/admin/accounts' || /^\/api\/v1\/admin\/(accounts\/(\d+|generate-auth-url|exchange-code)|proxies|proxies\/all)$/.test(p);
     if (p.startsWith('/api/v1/admin/') && key !== FULL_KEY && oauthPath !== (key === OAUTH_KEY)) return err(403, 'FORBIDDEN', 'insufficient permissions');
+    if (p === '/api/v1/admin/proxies/all' && method === 'GET') return ok(this.proxies);
+    if (p === '/api/v1/admin/proxies' && method === 'POST') {
+      const idem = headers.get('idempotency-key');
+      if (!idem) return err(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header is required');
+      // Like a careless upstream, the message quotes what was sent: it must never be passed on.
+      const said = `${body.protocol}://${body.username}:${body.password}@${body.host}:${body.port}`;
+      if (this.proxyCreateStatus) return err(this.proxyCreateStatus, 'PROXY_REFUSED', `cannot use ${said}`);
+      const valid = ['http', 'https', 'socks5', 'socks5h'].includes(body.protocol) && body.name && body.host && body.port >= 1 && body.port <= 65535;
+      if (!valid) return err(400, 'INVALID_PROXY', `not a proxy: ${said}`);
+      let data = this.idempotent.get(`proxy ${idem}`);
+      if (!data) {
+        data = { id: this.nextProxyId++, status: 'active', ...body };
+        this.proxies.push(data as Record<string, unknown>);
+        this.idempotent.set(`proxy ${idem}`, data);
+      }
+      return ok(data);
+    }
     if (p === '/api/v1/admin/accounts/generate-auth-url' && method === 'POST') {
       const n = ++this.sessionSeq;
       const sessionId = `gw-session-SECRET-${n}`;

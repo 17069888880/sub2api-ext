@@ -28,10 +28,12 @@ import {
   type GatewayAccount,
   type GatewayAccountDetail,
   type GatewayClient,
+  type GatewayProxy,
   type GatewayRefusal,
   type OauthTokens,
 } from './gateway.ts';
 import { HttpError, json, readJson, MSG, type Router } from './http.ts';
+import { parseProxy, proxyLabel, proxyName, sameProxy, type ProxySpec } from './proxy.ts';
 
 export const OAUTH_GATEWAY_TIMEOUT_MS = 25_000;
 const MAX_CODE_LENGTH = 2048;
@@ -241,13 +243,17 @@ async function start(ctx: Ctx, { session, member }: Authed): Promise<Response> {
   if (!gw) throw new HttpError(503, MSG.oauthDisabled);
   if (!canAddAccounts(ctx.env, member)) throw new HttpError(403, MSG.oauthNotAllowed);
 
-  // A member's template is the one the admin chose; whatever the body says is not even read.
+  // The proxy of the new account is chosen by whoever adds it, admin or member; it is checked
+  // before anything else is done. A member's template is the one the admin chose: of a member's
+  // body only `proxy` is read.
+  const body = await readJson(ctx.request);
+  const proxy = proxyChoice(body.proxy);
   let templateId: number;
   if (member) {
     templateId = member.add_template_account_id!;
     if ((await ctx.db.authorizedCount(member.id)) >= MAX_AUTHORIZED_ACCOUNTS) throw new HttpError(409, MSG.oauthTooManyAccounts);
   } else {
-    const raw = (await readJson(ctx.request)).template_account_id;
+    const raw = body.template_account_id;
     if (raw === undefined || raw === null) throw new HttpError(400, MSG.templateRequired);
     if (!isAccountId(raw)) throw new HttpError(400, MSG.accountIdsInvalid);
     templateId = raw;
@@ -262,9 +268,34 @@ async function start(ctx: Ctx, { session, member }: Authed): Promise<Response> {
   );
   // A request whose client went away may be cancelled at any await. The rest is handed to
   // waitUntil as well, so the slot is given back even then.
-  const work = issueLink(ctx, gw, { session, member }, { flowId, templateId, now, slot });
+  const work = issueLink(ctx, gw, { session, member }, { flowId, templateId, proxy, now, slot });
   ctx.waitUntil(work.then(ignore, ignore));
   return work;
+}
+
+// What the body says about the proxy: null for "none", else the proxy, checked. The key has to
+// be there: a page from before this choice existed would otherwise add accounts without a proxy.
+function proxyChoice(raw: unknown): ProxySpec | null {
+  if (raw === undefined) throw new HttpError(400, MSG.proxyRequired);
+  if (raw === null) return null;
+  const parsed = typeof raw === 'string' ? parseProxy(raw) : 'format';
+  if (parsed === 'internal') throw new HttpError(400, MSG.proxyInternal);
+  if (parsed === 'format') throw new HttpError(400, MSG.proxyInvalid);
+  return parsed;
+}
+
+// The gateway's id for this proxy: the identical one it already has, else a new one. `known` is
+// the gateway's list, passwords included; nothing of it, and nothing of `proxy`, is logged.
+async function gatewayProxyId(gw: GatewayClient, proxy: ProxySpec, known: GatewayProxy[]): Promise<number> {
+  const same = known.find((p) => sameProxy(p, proxy));
+  if (same) return same.id;
+  const { protocol, host, port, username, password } = proxy;
+  const made = await gw.createProxy({ name: proxyName(proxy), protocol, host, port, username, password }, crypto.randomUUID());
+  if (made.ok) return made.id;
+  // A 4xx is the gateway saying it does not accept this proxy; anything else is the gateway failing.
+  if (made.status < 400 || made.status >= 500) throw new GatewayError(`/api/v1/admin/proxies: status ${made.status}`);
+  console.error('oauth start: the gateway refused the proxy', made.status, made.reason);
+  throw new HttpError(400, MSG.proxyInvalid);
 }
 
 // The slot is given back unless a link comes out, so only links that were actually issued count
@@ -274,18 +305,27 @@ async function issueLink(
   ctx: Ctx,
   gw: GatewayClient,
   { session, member }: Authed,
-  o: { flowId: string; templateId: number; now: number; slot: { attemptId: number; attempts: number; issued: number } },
+  o: { flowId: string; templateId: number; proxy: ProxySpec | null; now: number; slot: { attemptId: number; attempts: number; issued: number } },
 ): Promise<Response> {
   let authUrl: string | null = null;
+  let proxyId: number | null = null;
   let overLimit = false;
   try {
     if (o.slot.attempts > MAX_OAUTH_START_ATTEMPTS || o.slot.issued > MAX_OAUTH_STARTS) {
       overLimit = true;
       throw new HttpError(429, MSG.oauthTooManyStarts);
     }
+    // The template and the gateway's proxies are asked for together (one wait on a slow
+    // gateway). A proxy is only created once the template is known to be usable.
+    const proxiesRead = o.proxy ? outcome(gw.listProxies()) : null;
     const template = await suitableTemplate(gw, o.templateId);
     if (!template) throw new HttpError(409, member ? MSG.templateUnusableMember : MSG.templateUnusableAdmin);
-    const proxyId = isAccountId(template.proxy_id) ? template.proxy_id : null;
+    // The template's own proxy is not looked at: accounts are not to share one.
+    if (o.proxy && proxiesRead) {
+      const proxies = await proxiesRead;
+      if (!proxies.ok) throw proxies.error;
+      proxyId = await gatewayProxyId(gw, o.proxy, proxies.value);
+    }
     const link = await gw.generateAuthUrl(proxyId);
     if (!(await ctx.db.activateOauthFlow(o.flowId, link.sessionId, proxyId))) {
       throw new GatewayError('oauth start: the slot was gone when the link arrived');
@@ -302,7 +342,15 @@ async function issueLink(
         .catch((e) => console.error('oauth start: could not release the slot', e instanceof Error ? e.message : e));
     }
   }
-  await ctx.db.audit(session.email, 'oauth.start', { flow_id: o.flowId, member_id: member?.id ?? null, template_account_id: o.templateId }, o.now);
+  // The proxy is recorded without its credentials.
+  const detail = {
+    flow_id: o.flowId,
+    member_id: member?.id ?? null,
+    template_account_id: o.templateId,
+    proxy: o.proxy ? proxyLabel(o.proxy) : 'none',
+    proxy_id: proxyId,
+  };
+  await ctx.db.audit(session.email, 'oauth.start', detail, o.now);
   return json({ flow_id: o.flowId, auth_url: authUrl, expires_at: o.now + OAUTH_FLOW_TTL_MS });
 }
 

@@ -5,6 +5,15 @@ import { templateCandidates, templateLabel } from '../format.js';
 // A remaining time outside (0, 1 h] means this device's clock is off: no countdown then, the server decides.
 const MAX_PLAUSIBLE_TTL_MS = 60 * 60_000;
 const LIST_NOT_READY = '参照账号列表还没有加载出来，请稍候；如果加载失败，请先点「重试」。';
+const PROXY_BAD = '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。';
+// protocol://[user[:password]@]host:port. Loose on purpose (anything the server could accept
+// passes): it only catches a wrong shape before a request is made; the server does the real check.
+const PROXY_SHAPE = /^(?:https?|socks5h?):\/\/(?:\S*@)?(?:\[[0-9a-f:.%]+\]|[^\s:/?#@[\]]+):(\d{1,5})\/?$/i;
+
+function proxyLooksRight(s) {
+  const m = s.length <= 1024 ? PROXY_SHAPE.exec(s) : null;
+  return !!m && Number(m[1]) >= 1 && Number(m[1]) <= 65535;
+}
 
 /**
  * Whether a failed finish used the link up, so a new one is needed. The server says so with
@@ -28,7 +37,7 @@ function parseStart(res) {
 /**
  * Opens the "add a Claude account" dialog: generate an authorization link, sign in on Claude's page,
  * paste the code back. user is ctx.user; onAdded(account) runs after the account was created.
- * The link and the code are kept in this dialog's memory only (never in web storage) and dropped on close.
+ * The proxy, the link and the code are kept in this dialog's memory only (never in web storage) and dropped on close.
  */
 export function openAddAccountDialog(user, onAdded) {
   const isAdmin = user.role === 'admin';
@@ -42,22 +51,43 @@ export function openAddAccountDialog(user, onAdded) {
 
   const errorBox = h('div', { class: 'form-error', role: 'alert', hidden: true });
 
-  /* ---------- step 1: what will happen (+ the template, for admins) ---------- */
+  /* ---------- step 1: what will happen, the template (admins), the proxy ---------- */
   const templateSel = h('select', { class: 'input', id: 'oauth-template', 'aria-describedby': 'oauth-template-hint', disabled: true },
     h('option', { value: '', text: '加载中...' }));
   const templateState = h('div', { class: 'hint error', role: 'status' });
+  // The proxy is never copied from the template: whoever adds the account enters one, or says "none".
+  const proxyOn = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-on', value: 'on', checked: true });
+  const proxyOff = h('input', { type: 'radio', name: 'oauth-proxy-mode', id: 'oauth-proxy-off', value: 'off', 'aria-describedby': 'oauth-proxy-off-note' });
+  const proxyIn = h('input', {
+    class: 'input', id: 'oauth-proxy', type: 'text', name: 'oauth-proxy', maxlength: '1024', placeholder: 'socks5://用户名:密码@主机:端口',
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-label': '代理地址', 'aria-describedby': 'oauth-proxy-hint',
+  });
+  const proxyBox = h('div', { class: 'field' },
+    proxyIn,
+    h('span', { class: 'hint', id: 'oauth-proxy-hint', text: '这个账号以后的请求都走这个代理。支持 http、https、socks5、socks5h。' }),
+  );
+  const proxyOffNote = h('div', { class: 'caution', id: 'oauth-proxy-off-note', hidden: true, text: '不使用代理时，这个账号的请求会从平台服务器直接发出。' });
   const step1 = h('div', {},
     h('p', { class: 'lead', text: '添加一个 Claude 账号分三步：' }),
     h('ol', { class: 'steps', id: 'add-acct-steps' },
-      h('li', { text: '点「生成授权链接」，然后打开授权页面。' }),
+      h('li', { text: '填好下面的内容，点「生成授权链接」，然后打开授权页面。' }),
       h('li', { text: '用要添加的 Claude 账号登录并同意授权，页面会显示一串授权码。' }),
       h('li', { text: '把授权码粘贴回这里，点「完成添加」。' }),
     ),
     isAdmin && h('div', { class: 'field' },
       h('label', { for: 'oauth-template', text: '参照账号' }),
       templateSel,
-      h('span', { class: 'hint', id: 'oauth-template-hint', text: '新账号的分组、代理、并发等设置会照抄这个账号。' }),
+      h('span', { class: 'hint', id: 'oauth-template-hint', text: '新账号的分组、并发等设置会照抄这个账号；代理不照抄，在下面单独填写。' }),
       templateState,
+    ),
+    h('fieldset', { class: 'choice' },
+      h('legend', { text: '代理' }),
+      h('div', { class: 'choice-opts' },
+        h('label', { for: 'oauth-proxy-on' }, proxyOn, '使用代理'),
+        h('label', { for: 'oauth-proxy-off' }, proxyOff, '不使用代理'),
+      ),
+      proxyBox,
+      proxyOffNote,
     ),
   );
 
@@ -207,6 +237,18 @@ export function openAddAccountDialog(user, onAdded) {
       }
       body.template_account_id = id;
     }
+    // The server wants the key from admins and members alike: a proxy string, or null for an explicit "none".
+    if (proxyOn.checked) {
+      const proxy = proxyIn.value.trim();
+      if (!proxyLooksRight(proxy)) {
+        proxyIn.setAttribute('aria-invalid', 'true');
+        if (step === 1) proxyIn.focus();
+        return showError(proxy ? PROXY_BAD : '请填写代理，或选择「不使用代理」。');
+      }
+      body.proxy = proxy;
+    } else {
+      body.proxy = null;
+    }
     const focusNext = await run(btn, async () => {
       try {
         const start = parseStart(await Api.oauthStart(body));
@@ -223,6 +265,11 @@ export function openAddAccountDialog(user, onAdded) {
         showError(err.message);
         // For an admin a 409 means the chosen template cannot be used (any more): offer the list as it is now.
         if (isAdmin && step === 1 && err.status === 409) loadTemplates();
+        // A 400 here is about what was entered, and with a proxy entered that is the proxy.
+        if (err.status === 400 && step === 1 && proxyOn.checked) {
+          proxyIn.setAttribute('aria-invalid', 'true');
+          return proxyIn;
+        }
         return btn;
       }
     }, '生成中...');
@@ -284,6 +331,22 @@ export function openAddAccountDialog(user, onAdded) {
   regenBtn.addEventListener('click', () => generate(regenBtn));
   codeIn.addEventListener('input', () => codeIn.removeAttribute('aria-invalid'));
   templateSel.addEventListener('change', () => { chosen = templateSel.value; templateSel.removeAttribute('aria-invalid'); });
+  proxyIn.addEventListener('input', () => proxyIn.removeAttribute('aria-invalid'));
+  // What was typed stays in the (hidden) field, so switching back to "使用代理" brings it back.
+  const syncProxy = () => {
+    proxyBox.hidden = !proxyOn.checked;
+    proxyOffNote.hidden = proxyOn.checked;
+    if (!proxyOn.checked) proxyIn.removeAttribute('aria-invalid');
+  };
+  proxyOn.addEventListener('change', syncProxy);
+  proxyOff.addEventListener('change', syncProxy);
+
+  /** Where the keyboard focus goes on step 1: the first thing still to fill in, else the generate button. */
+  function firstToFill() {
+    if (isAdmin && !chosen) return templateSel;
+    if (proxyOn.checked && !proxyIn.value.trim()) return proxyIn;
+    return genBtn;
+  }
 
   copyBtn.addEventListener('click', async () => {
     if (!flow) return;
@@ -337,7 +400,7 @@ export function openAddAccountDialog(user, onAdded) {
       if (chosen) templateSel.value = chosen;
       templateSel.disabled = false;
       if (lost) mount(templateState, '之前选的参照账号现在不能用了，请重新选择。');
-      if (moveFocus && step === 1 && !busy) (chosen ? genBtn : templateSel).focus();
+      if (moveFocus && step === 1 && !busy) firstToFill().focus();
     } catch (err) {
       if (err.status === 401) { close(); return; }
       if (!dlg.open || load !== templateLoads) return;
@@ -353,6 +416,7 @@ export function openAddAccountDialog(user, onAdded) {
   dlg.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
   dlg.addEventListener('close', () => {
     clearFlow();
+    proxyIn.value = ''; // it carries a password: gone with the dialog
     window.removeEventListener('hashchange', close);
     dlg.remove();
   });
@@ -361,6 +425,6 @@ export function openAddAccountDialog(user, onAdded) {
 
   document.body.appendChild(dlg);
   dlg.showModal();
-  if (isAdmin) loadTemplates({ opening: true }); else genBtn.focus();
+  if (isAdmin) loadTemplates({ opening: true }); else firstToFill().focus();
   return dlg;
 }
