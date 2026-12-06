@@ -219,7 +219,7 @@ table.data th:last-child { border-top-right-radius: var(--radius); }
 .switch:active::after { width: 22px; }
 .switch[aria-checked="true"]:active::after { left: 15px; }
 .switch.pending { opacity: .7; }
-.switch-wrap { display: inline-flex; align-items: center; gap: 8px; }
+.switch-wrap { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 
 /* usage windows */
 .usage { display: flex; flex-direction: column; gap: 4px; min-width: 210px; }
@@ -301,3 +301,37 @@ dialog::backdrop { background: rgba(15, 18, 22, .45); }
 .captcha-msg.error { color: var(--danger); }
 /* the Turnstile widget is 300px wide: keep it inside the card down to 360px screens */
 @media (max-width: 380px) { .login-card { padding: 24px 12px; } }
+
+/* add-account dialog */
+a.btn { text-decoration: none; }
+.hint.error { color: var(--danger); }
+.hint .link-btn, .link-valid .link-btn { margin: 0; padding: 4px 0; font-size: inherit; }
+.add-acct { width: 520px; }
+.add-acct .dlg-body { padding-bottom: 6px; }
+.add-acct .lead { margin: 0 0 10px; color: var(--text); }
+.steps { margin: 0 0 14px; padding-left: 22px; }
+.steps li + li { margin-top: 4px; }
+.link-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.link-valid { display: flex; align-items: baseline; gap: 0 10px; flex-wrap: wrap; margin-bottom: 14px; font-size: 12px; color: var(--muted); }
+.busy-note { font-size: 12px; color: var(--muted); }
+.busy-note:not(:empty) { margin-bottom: 14px; }
+.bind-tag.own { background: var(--info-bg); color: var(--info); }
+
+/* members: who may add accounts */
+.list-notes { margin: 0 2px 10px; }
+.list-notes .hint { margin: 0 0 4px; }
+select.tpl-select { width: 200px; min-height: 32px; font-size: 13px; }
+/* With its eight columns the members table (.stack.wide) turns into stacked cards earlier than other tables. */
+@media (max-width: 1100px) {
+  table.data.stack.wide, table.data.stack.wide tbody, table.data.stack.wide tr, table.data.stack.wide td { display: block; width: 100%; }
+  table.data.stack.wide thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  table.data.stack.wide tr { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  table.data.stack.wide tr:last-child { border-bottom: 0; }
+  table.data.stack.wide td { border: 0; padding: 4px 0; display: grid; grid-template-columns: 78px 1fr; gap: 8px; align-items: start; }
+  table.data.stack.wide td::before { content: attr(data-label); color: var(--muted); font-size: 12px; padding-top: 2px; }
+  table.data.stack.wide td.td-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-bottom: 6px; }
+  table.data.stack.wide td.td-title::before { display: none; }
+  table.data.stack.wide td.td-title .bind-tag { margin-left: 2px; }
+  table.data.stack.wide .row-actions { justify-content: flex-start; }
+  select.tpl-select { width: 100%; max-width: 360px; min-width: 0; }
+}

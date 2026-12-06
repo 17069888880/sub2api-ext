@@ -52,10 +52,11 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           GATEWAY_ADMIN_KEY: ${{ secrets.GATEWAY_ADMIN_KEY }}
+          GATEWAY_OAUTH_KEY: ${{ secrets.GATEWAY_OAUTH_KEY }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
         run: |
           node --input-type=module -e '
-            const names = ["GATEWAY_ADMIN_KEY", "SESSION_SECRET"];
+            const names = ["GATEWAY_ADMIN_KEY", "GATEWAY_OAUTH_KEY", "SESSION_SECRET"];
             const set = Object.fromEntries(names.filter((n) => process.env[n]).map((n) => [n, process.env[n]]));
             process.stdout.write(JSON.stringify(set));
           ' > "$RUNNER_TEMP/secrets.json"

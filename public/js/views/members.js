@@ -1,17 +1,29 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, formatDateTime, formatAgo } from '../dom.js';
+import { templateCandidates, templateLabel } from '../format.js';
 import { openAssignDialog } from './assign.js';
 
-const COLS = ['邮箱', '备注', '启用', '最后登录', '已分配账号', '操作'];
+const COLS = ['邮箱', '备注', '启用', '最后登录', '已分配账号', '允许添加账号', '参照账号', '操作'];
+const TEMPLATE_TIP = '新账号的分组、代理、并发等设置会照抄这个账号';
 
-export function renderMembers(container) {
+export function renderMembers(container, ctx) {
   let alive = true;
   let members = [];
+  // Accounts a member's new account can copy its settings from; null until loaded (or when loading failed).
+  let templates = null;
+  let templatesFailed = false;
   const rows = new Map(); // id -> tr
   const dialogs = new Set();
 
   const listBox = h('div', {}, h('div', { class: 'card empty', text: '加载中...' }));
   const countEl = h('span', { class: 'page-meta' });
+  const templateError = h('p', { class: 'hint error', role: 'status', hidden: true });
+  const listNotes = h('div', { class: 'list-notes', hidden: true },
+    h('p', { class: 'hint', text: '打开「允许添加账号」后，成员可以自己授权添加 Claude 账号，添加的账号会直接出现在他的账号列表里。新账号的分组、代理、并发等设置会照抄给他选的「参照账号」。' }),
+    // An admin's own flag is false only when the server has no key for this feature.
+    ctx.user.can_add_accounts === false && h('p', { class: 'hint', text: '「添加账号」功能还没有开通：服务器没有配置 GATEWAY_OAUTH_KEY。开通前无法打开开关或更换参照账号。' }),
+    templateError,
+  );
 
   /* ---------- add form ---------- */
   const emailIn = h('input', { class: 'input', id: 'add-email', type: 'email', autocomplete: 'off', placeholder: '成员在网关登录用的邮箱', required: true, inputmode: 'email' });
@@ -57,6 +69,7 @@ export function renderMembers(container) {
       addForm,
       h('p', { class: 'hint', text: '成员使用网关的邮箱和密码登录本后台，只能看到分配给他的账号（名称和邮箱已脱敏）。成员首次登录后会绑定到对应的网关账号，同邮箱的其他网关账号无法再使用该成员身份。' }),
     ),
+    listNotes,
     listBox,
   );
 
@@ -82,13 +95,27 @@ export function renderMembers(container) {
     const bindTip = '成员首次登录后会绑定到对应的网关账号';
     const bindTag = h('span', { class: `bind-tag ${m.bound ? 'bound' : ''}`, title: bindTip, text: m.bound ? '已绑定' : '未绑定' });
 
+    const grantSw = h('button', {
+      type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!m.can_add_accounts),
+      'aria-label': `允许 ${m.email} 添加账号`, dataset: { ctl: 'grant' },
+    });
+    const templateSel = h('select', { class: 'input tpl-select', 'aria-label': `${m.email} 的参照账号`, title: TEMPLATE_TIP, dataset: { ctl: 'template' } });
+    fillTemplateSelect(templateSel, m);
+    grantSw.addEventListener('click', () => toggleGrant(m, grantSw, templateSel));
+    templateSel.addEventListener('change', () => changeTemplate(m, grantSw, templateSel));
+
     const tr = h('tr', { dataset: { id: String(m.id) } },
       h('td', { class: 'td-title', 'data-label': COLS[0] }, h('span', { class: 'cell-name', text: m.email }), ' ', bindTag),
       noteCell,
       h('td', { 'data-label': COLS[2] }, h('span', { class: 'switch-wrap' }, sw, h('span', { class: 'muted sw-text', text: m.enabled ? '已启用' : '已禁用' }))),
       h('td', { 'data-label': COLS[3] }, lastLogin(m)),
       h('td', { class: 'mono', 'data-label': COLS[4], text: `${(m.account_ids || []).length} 个` }),
-      h('td', { 'data-label': COLS[5] }, h('div', { class: 'row-actions' }, editBtn, assignBtn, resetBtn, delBtn)),
+      h('td', { 'data-label': COLS[5] }, h('div', {},
+        h('span', { class: 'switch-wrap' }, grantSw, h('span', { class: 'muted sw-text', text: m.can_add_accounts ? '已允许' : '未允许' })),
+        h('div', { class: 'cell-sub mono', text: `已添加 ${(m.authorized_account_ids || []).length} 个` }),
+      )),
+      h('td', { 'data-label': COLS[6] }, templateSel),
+      h('td', { 'data-label': COLS[7] }, h('div', { class: 'row-actions' }, editBtn, assignBtn, resetBtn, delBtn)),
     );
     const old = rows.get(m.id);
     if (old && old.parentNode) old.replaceWith(tr);
@@ -96,8 +123,39 @@ export function renderMembers(container) {
     return tr;
   }
 
+  /** Options of one row's template select: the stored choice stays visible even when it cannot be offered. */
+  function fillTemplateSelect(sel, m) {
+    const stored = Number.isSafeInteger(m.add_template_account_id) ? m.add_template_account_id : null;
+    const value = stored === null ? '' : String(stored);
+    sel.removeAttribute('aria-invalid');
+    if (templates === null) {
+      mount(sel, h('option', { value, text: templatesFailed ? '列表加载失败' : '加载中...' }));
+      sel.disabled = true;
+      return;
+    }
+    const known = stored !== null && templates.some((a) => a.id === stored);
+    mount(sel,
+      stored === null && h('option', { value: '', text: templates.length ? '请选择' : '没有可用的账号', disabled: true, selected: true }),
+      stored !== null && !known && h('option', { value, text: `ID ${stored}（已不能参照，请重选）`, selected: true }),
+      templates.map((a) => h('option', { value: String(a.id), text: templateLabel(a) })),
+    );
+    if (known) sel.value = value;
+    else if (stored !== null) sel.setAttribute('aria-invalid', 'true');
+    sel.disabled = templates.length === 0;
+  }
+
+  function refreshTemplateSelects() {
+    for (const m of members) {
+      const tr = rows.get(m.id);
+      // A row that is being saved is redrawn when its request ends.
+      const sel = tr && !tr.dataset.saving ? tr.querySelector('[data-ctl="template"]') : null;
+      if (sel) fillTemplateSelect(sel, m);
+    }
+  }
+
   function renderList() {
     countEl.textContent = members.length ? `共 ${members.length} 个成员` : '';
+    listNotes.hidden = !members.length;
     rows.clear();
     if (!members.length) {
       mount(listBox, h('div', { class: 'card empty' },
@@ -107,7 +165,7 @@ export function renderMembers(container) {
       return;
     }
     mount(listBox, h('div', { class: 'card table-wrap' },
-      h('table', { class: 'data stack' },
+      h('table', { class: 'data stack wide' },
         h('thead', {}, h('tr', {}, COLS.map((c) => h('th', { scope: 'col', text: c })))),
         h('tbody', {}, members.map(renderRow)),
       ),
@@ -145,6 +203,71 @@ export function renderMembers(container) {
       if (err.status === 401) return;
       toast(`${next ? '启用' : '禁用'}失败，已恢复原状态：${err.message}`, 'error');
     }
+  }
+
+  /* "允许添加账号" + "参照账号": saved together; both controls stay locked until the server answers. */
+  async function saveGrant(m, patch, sw, sel, text) {
+    const refocus = document.activeElement === sw ? 'grant' : document.activeElement === sel ? 'template' : null;
+    const tr = rows.get(m.id);
+    if (tr) tr.dataset.saving = '1';
+    for (const el of [sw, sel]) { el.disabled = true; el.setAttribute('aria-busy', 'true'); }
+    sw.classList.add('pending');
+    try {
+      const { member } = await Api.updateMember(m.id, patch);
+      if (!alive) return;
+      replaceMember(member);
+      toast(text.ok(member), 'success');
+    } catch (err) {
+      if (!alive) return;
+      const current = members.find((x) => x.id === m.id);
+      if (current) renderRow(current); // back to what the server last told us
+      if (err.status !== 401) toast(`${text.fail}：${err.message}`, 'error');
+    }
+    // The row was redrawn: put the keyboard focus back on the control that was used.
+    if (refocus) rows.get(m.id)?.querySelector(`[data-ctl="${refocus}"]`)?.focus();
+  }
+
+  function toggleGrant(m, sw, sel) {
+    if (sw.disabled) return;
+    const next = !m.can_add_accounts;
+    const patch = { can_add_accounts: next };
+    if (next) {
+      if (!sel.value) {
+        if (templates === null) {
+          toast(templatesFailed ? '参照账号列表没有加载出来，请先点列表上方的「重试」。' : '参照账号列表还在加载，请稍候再试。', 'error');
+        } else if (!templates.length) {
+          toast('网关里还没有可以参照的 Anthropic OAuth 账号，暂时无法开启。', 'error');
+        } else {
+          sel.setAttribute('aria-invalid', 'true');
+          sel.focus();
+          toast('请先选择参照账号，再打开开关。', 'error');
+        }
+        return;
+      }
+      if (templates !== null && !templates.some((a) => String(a.id) === sel.value)) {
+        sel.focus();
+        toast('原来的参照账号已经不能用了，请先重新选择一个。', 'error');
+        return;
+      }
+      // The switch and the template go in one request: the server needs a template to turn this on.
+      patch.add_template_account_id = Number(sel.value);
+    }
+    // Turning it off sends the switch alone: that must work even when the template is gone.
+    sw.setAttribute('aria-checked', String(next));
+    sw.parentNode.querySelector('.sw-text').textContent = next ? '已允许' : '未允许';
+    saveGrant(m, patch, sw, sel, {
+      ok: (member) => (next ? `已允许 ${member.email} 添加账号。` : `已关闭 ${member.email} 的添加账号权限。`),
+      fail: `${next ? '开启' : '关闭'}失败，已恢复原状态`,
+    });
+  }
+
+  function changeTemplate(m, sw, sel) {
+    const id = Number(sel.value);
+    if (!sel.value || !Number.isSafeInteger(id)) return;
+    saveGrant(m, { can_add_accounts: !!m.can_add_accounts, add_template_account_id: id }, sw, sel, {
+      ok: (member) => `已保存 ${member.email} 的参照账号。`,
+      fail: '保存参照账号失败，已恢复原选择',
+    });
   }
 
   function editNote(m, cell, editBtn) {
@@ -266,7 +389,33 @@ export function renderMembers(container) {
       ));
     }
   }
+
+  /** The accounts offered as "参照账号". The member list does not wait for it: the selects fill in when it arrives. */
+  async function loadTemplates() {
+    const retried = templateError.contains(document.activeElement); // keep the keyboard focus somewhere useful afterwards
+    templates = null;
+    templatesFailed = false;
+    templateError.hidden = true;
+    refreshTemplateSelects();
+    try {
+      const data = await Api.adminAccounts();
+      if (!alive) return;
+      templates = templateCandidates(data.accounts);
+      refreshTemplateSelects();
+      if (retried) listBox.querySelector('[data-ctl="template"]:not(:disabled)')?.focus();
+    } catch (err) {
+      if (!alive || err.status === 401) return;
+      templatesFailed = true;
+      const retryBtn = h('button', { type: 'button', class: 'link-btn', text: '重试', onclick: loadTemplates });
+      mount(templateError, `参照账号列表加载失败：${err.message} `, retryBtn);
+      templateError.hidden = false;
+      refreshTemplateSelects();
+      if (retried) retryBtn.focus();
+    }
+  }
+
   load();
+  loadTemplates();
 
   return () => {
     alive = false;

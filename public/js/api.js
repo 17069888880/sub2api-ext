@@ -73,4 +73,8 @@ export const Api = {
   deleteMember: (id) => api('DELETE', `/api/admin/members/${encodeURIComponent(id)}`),
   assignAccounts: (id, account_ids) => api('PUT', `/api/admin/members/${encodeURIComponent(id)}/accounts`, { account_ids }),
   adminAccounts: () => api('GET', '/api/admin/accounts'),
+  /** body: { template_account_id } for an admin, {} for a member. Answers { flow_id, auth_url, expires_at (ms) }. */
+  oauthStart: (body = {}) => api('POST', '/api/oauth/anthropic/start', body),
+  /** body: { flow_id, code, name? }. Answers { account: { id, name, email } }, masked like every member row. */
+  oauthFinish: (body) => api('POST', '/api/oauth/anthropic/finish', body),
 };

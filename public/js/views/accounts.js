@@ -1,6 +1,7 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, liveText } from '../dom.js';
 import { platformType, statusBadge, onOff, capacity, usageWindows } from '../format.js';
+import { openAddAccountDialog } from './add-account.js';
 
 const REFRESH_MS = 30_000;
 // The server answers from its stored snapshot and refreshes it behind the answer; while it says
@@ -25,6 +26,12 @@ export function renderAccounts(container, ctx) {
   const usageNote = h('p', { class: 'page-note', hidden: true });
   const refreshBtn = h('button', { type: 'button', class: 'btn btn-sm', text: '刷新' });
   const body = h('div', {}, h('div', { class: 'card empty', text: '加载中...' }));
+  // A list request that was already on its way when the account was added cannot contain it:
+  // let that one end, then ask once more, so the new row shows without waiting for the next refresh.
+  const reloadAfterAdd = () => { const again = () => load(); (inflight || Promise.resolve()).then(again, again); };
+  const addBtn = ctx.user.can_add_accounts
+    ? h('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '添加账号', onclick: () => openAddAccountDialog(ctx.user, reloadAfterAdd) })
+    : null;
 
   mount(container,
     h('div', { class: 'page-head' },
@@ -32,6 +39,7 @@ export function renderAccounts(container, ctx) {
       updated,
       updating,
       refreshBtn,
+      addBtn,
     ),
     usageNote,
     body,
@@ -66,7 +74,10 @@ export function renderAccounts(container, ctx) {
       return;
     }
     const rows = accounts.map((a) => h('tr', {},
-      h('td', { class: 'td-title', 'data-label': COLUMNS[0] }, h('span', { class: 'cell-name', text: a.name || '—' })),
+      h('td', { class: 'td-title', 'data-label': COLUMNS[0] },
+        h('span', { class: 'cell-name', text: a.name || '—' }),
+        ctx.user.role !== 'admin' && a.origin === 'authorized' && [' ', h('span', { class: 'bind-tag own', title: '这个账号是你自己添加的', text: '我添加的' })],
+      ),
       h('td', { 'data-label': COLUMNS[1] }, h('span', { class: a.email ? '' : 'muted', text: a.email || '—' })),
       h('td', { class: 'nowrap', 'data-label': COLUMNS[2], text: platformType(a) }),
       h('td', { 'data-label': COLUMNS[3] }, capacity(a.capacity)),

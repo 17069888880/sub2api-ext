@@ -25,7 +25,7 @@ test('admin login sets a hardened cookie and audits', async () => {
   const t = withUsers();
   const r = await t.login('boss@example.com', 'pw-admin');
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body, { user: { email: 'boss@example.com', role: 'admin' } });
+  assert.deepEqual(r.body, { user: { email: 'boss@example.com', role: 'admin', can_add_accounts: false } });
   const sc = r.res.headers.get('set-cookie')!;
   for (const part of ['ext_session=', 'HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=7200']) assert.ok(sc.includes(part), part);
   assert.equal(r.res.headers.get('cache-control'), 'no-store');
@@ -35,7 +35,7 @@ test('admin login sets a hardened cookie and audits', async () => {
   const audit = t.sql.prepare('SELECT actor_email, action FROM audit_log').all();
   assert.deepEqual(audit.map((a) => ({ ...a })), [{ actor_email: 'boss@example.com', action: 'login' }]);
   const me = await t.call('GET', '/api/me', { cookie: r.cookie });
-  assert.deepEqual(me.body, { user: { email: 'boss@example.com', role: 'admin' } });
+  assert.deepEqual(me.body, { user: { email: 'boss@example.com', role: 'admin', can_add_accounts: false } });
 });
 
 test('member login records gateway user id and last login', async () => {
@@ -179,7 +179,18 @@ test('member management CRUD and assignment', async () => {
   const { cookie } = await t.login('boss@example.com', 'pw-admin');
   const c = await t.call('POST', '/api/admin/members', { cookie, body: { email: ' New@Example.com ', note: 'hi' } });
   assert.equal(c.status, 200);
-  assert.deepEqual(c.body.member, { id: c.body.member.id, email: 'new@example.com', note: 'hi', enabled: true, bound: false, last_login_at: null, account_ids: [] });
+  assert.deepEqual(c.body.member, {
+    id: c.body.member.id,
+    email: 'new@example.com',
+    note: 'hi',
+    enabled: true,
+    bound: false,
+    last_login_at: null,
+    account_ids: [],
+    can_add_accounts: false,
+    add_template_account_id: null,
+    authorized_account_ids: [],
+  });
   const id = c.body.member.id;
   assert.equal((await t.call('POST', '/api/admin/members', { cookie, body: { email: 'NEW@example.com' } })).status, 409);
   assert.equal((await t.call('POST', '/api/admin/members', { cookie, body: { email: 'not-an-email' } })).status, 400);

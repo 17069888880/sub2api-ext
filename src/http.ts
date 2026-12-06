@@ -34,6 +34,30 @@ export const MSG = {
   accountIdsInvalid: '账号 ID 无效',
   tooManyAccounts: '每个成员最多分配 1000 个账号',
   bodyTooLarge: '提交的内容过大',
+  // Adding an account by OAuth. An error answer of finish after which the flow cannot be used any
+  // more carries `flow_ended: true`; the page goes back to its first step on that. (Older pages
+  // looked for "重新生成授权链接" in the message, which the messages that ask for a new link still contain.)
+  oauthDisabled: '添加账号功能尚未开启，请联系管理员。',
+  oauthNotAllowed: '您没有添加账号的权限，请联系管理员。',
+  templateRequired: '请先选择参照账号',
+  templateUnsuitable: '该账号不能作为参照账号，请选择一个 Anthropic OAuth 账号。',
+  templateNoGroups: '参照账号没有加入任何分组，添加的新账号将不会被调度，请换一个参照账号。',
+  templateUnusableMember: '参照账号已不可用，请联系管理员重新设置。',
+  templateUnusableAdmin: '参照账号已不可用，请换一个参照账号。',
+  oauthTooManyStarts: '生成授权链接的次数过多，请 1 小时后再试。',
+  oauthTooManyAccounts: '每个成员最多添加 50 个账号，如需更多请联系管理员。',
+  oauthStartFailed: '暂时无法生成授权链接，请稍后重试。',
+  oauthFlowInvalid: '授权链接已失效，请重新生成授权链接。',
+  oauthCodeInvalid: '请输入有效的授权码',
+  oauthNameTooLong: '账号名称不能超过 64 个字符',
+  oauthCodeRejected: '授权码无效或已过期，请重新生成授权链接。',
+  oauthDuplicate: '这个 Claude 账号已经在平台里了，不能重复添加。',
+  oauthDuplicateCheckFailed: '暂时无法核对这个账号是否已经添加过，请稍后重新生成授权链接再试。',
+  oauthIdentityBusy: '这个 Claude 账号正在添加中，请稍等一会儿再刷新列表查看。',
+  oauthStillRunning: '上一次提交还在处理中，请稍等一会儿再刷新列表查看。',
+  oauthMixedChannel: '参照账号所在的分组混用了不同渠道的账号，需要管理员在网关后台确认后才能添加，请联系管理员。',
+  oauthGatewayFailed: '暂时无法连接网关，请重新生成授权链接后再试。',
+  oauthCreateFailed: '添加账号失败，请重新生成授权链接后再试。',
 } as const;
 
 export class HttpError extends Error {
