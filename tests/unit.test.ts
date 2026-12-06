@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveStatus, maskEmail, maskName, mergeAccount } from '../src/accounts.ts';
+import { deriveStatus, maskEmail, maskName, mergeAccount, settled } from '../src/accounts.ts';
 import { signSession, verifySession } from '../src/session.ts';
 import { clientKey, originAllowed } from '../src/app.ts';
 import { account } from './helpers.ts';
@@ -63,6 +63,23 @@ test('mergeAccount picks email fallback, usage windows and capacity', () => {
   assert.equal(bare.email, null);
   assert.equal(bare.usage, null);
   assert.equal(bare.capacity.current, null);
+  // Anthropic OAuth accounts keep the address under `email_address`.
+  const claude = (o: Record<string, unknown>) => mergeAccount(account(9, { credentials: {}, ...o }) as never, undefined, null, Date.now()).email;
+  assert.equal(claude({ extra: { email_address: 'c@claude.test' } }), 'c@claude.test');
+  assert.equal(claude({ credentials: { email_address: 'd@claude.test' }, extra: {} }), 'd@claude.test');
+});
+
+test('settled drops a temporary state whose end time has passed', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const row = (o: Record<string, unknown>) =>
+    ({ ...mergeAccount(account(1) as never, undefined, null, now), ...o }) as ReturnType<typeof mergeAccount>;
+  const limited = row({ status: 'rate_limited', status_until: '2026-12-01T00:10:00Z' });
+  assert.equal(settled(limited, now), limited, 'still limited: untouched');
+  const later = now + 11 * 60_000;
+  assert.deepEqual([settled(limited, later).status, settled(limited, later).status_until], ['active', null]);
+  assert.equal(settled(row({ status: 'overloaded', status_until: '2026-12-01T00:10:00Z', schedulable: false }), later).status, 'paused');
+  const broken = row({ status: 'error' });
+  assert.equal(settled(broken, later), broken, 'states without an end time never change');
 });
 
 test('session sign/verify, expiry and tampering', async () => {

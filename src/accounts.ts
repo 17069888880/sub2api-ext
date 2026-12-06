@@ -1,12 +1,12 @@
-// Turning gateway accounts into the rows the browser sees: status derivation, masking, merge, cache.
+// Turning gateway accounts into the rows the browser sees: status derivation, masking, merge.
 
-import type { GatewayAccount, GatewayClient, GatewayUsage } from './gateway.ts';
+import type { GatewayAccount, GatewayUsage } from './gateway.ts';
 
 export type Status = 'active' | 'error' | 'rate_limited' | 'overloaded' | 'paused' | 'temp_unschedulable' | 'disabled';
 export type Window = { utilization: number | null; resets_at: string | null };
 export type Usage = { five_hour?: Window; seven_day?: Window; seven_day_sonnet?: Window; thirty_day?: Window };
 
-// Unmasked merged row; kept only in Worker memory.
+// Unmasked merged row. It stays on the server (Worker memory and the D1 snapshot); the browser only gets masked rows.
 export type MergedAccount = {
   id: number;
   name: string;
@@ -66,7 +66,7 @@ export function deriveStatus(a: GatewayAccount, now: number): { status: Status; 
 
 const WINDOWS = ['five_hour', 'seven_day', 'seven_day_sonnet', 'thirty_day'] as const;
 
-function pickUsage(u: GatewayUsage | undefined): Usage | null {
+export function pickUsage(u: GatewayUsage | undefined): Usage | null {
   if (!u) return null;
   const out: Usage = {};
   for (const k of WINDOWS) {
@@ -87,7 +87,7 @@ export function mergeAccount(
   now: number,
 ): MergedAccount {
   const { status, until } = deriveStatus(a, now);
-  const email = a.credentials?.email || a.extra?.email || null;
+  const email = a.credentials?.email || a.extra?.email || a.extra?.email_address || a.credentials?.email_address || null;
   return {
     id: a.id,
     name: String(a.name ?? ''),
@@ -102,6 +102,13 @@ export function mergeAccount(
   };
 }
 
+// A stored row keeps the status it had when it was fetched. Once the time a temporary state was
+// due to end has passed, showing it as still limited (with a recovery time in the past) would be wrong.
+export function settled(a: MergedAccount, now: number): MergedAccount {
+  if (!a.status_until || future(a.status_until, now)) return a;
+  return { ...a, status: a.schedulable ? 'active' : 'paused', status_until: null };
+}
+
 export const toMemberRow = (a: MergedAccount): AccountRow => ({ ...a, name: maskName(a.name), email: maskEmail(a.email) });
 export const toAdminRow = (a: MergedAccount): AdminAccountRow => ({
   id: a.id,
@@ -112,38 +119,6 @@ export const toAdminRow = (a: MergedAccount): AdminAccountRow => ({
   status: a.status,
 });
 
-export type Snapshot = { accounts: MergedAccount[]; updated_at: string };
-
-// One merged snapshot per isolate for 30 s; concurrent requests share one in-flight fetch so
-// a burst of viewers costs the gateway one round of calls (its limit is 240 requests/min per key).
-export class AccountCache {
-  private value: { at: number; snap: Snapshot } | null = null;
-  private inflight: Promise<Snapshot> | null = null;
-
-  constructor(private readonly ttlMs = 30_000) {}
-
-  get(gw: GatewayClient, now: () => number): Promise<Snapshot> {
-    if (this.value && now() - this.value.at < this.ttlMs) return Promise.resolve(this.value.snap);
-    if (!this.inflight) {
-      this.inflight = load(gw, now)
-        .then((snap) => {
-          this.value = { at: now(), snap };
-          return snap;
-        })
-        .finally(() => {
-          this.inflight = null;
-        });
-    }
-    return this.inflight;
-  }
-}
-
-async function load(gw: GatewayClient, now: () => number): Promise<Snapshot> {
-  const [list, current] = await Promise.all([gw.listAccounts(), gw.concurrency()]);
-  const usage = await gw.usage(list.map((a) => a.id));
-  const t = now();
-  return {
-    accounts: list.map((a) => mergeAccount(a, usage.get(a.id), current, t)),
-    updated_at: new Date(t).toISOString(),
-  };
-}
+// What the D1 snapshot stores (see snapshot.ts). updated_at: when the list was fetched;
+// usage_updated_at: when usage last arrived, null until it first does.
+export type Snapshot = { accounts: MergedAccount[]; updated_at: string; usage_updated_at: string | null };

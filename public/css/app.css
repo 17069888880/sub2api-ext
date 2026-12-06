@@ -150,6 +150,7 @@ a { color: var(--primary); }
 .page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .page-head h1 { font-size: 20px; margin: 0; flex: 1; min-width: 140px; }
 .page-meta { color: var(--muted); font-size: 13px; }
+.page-note { margin: -6px 0 12px; color: var(--muted); font-size: 13px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .card-pad { padding: 16px; }
 .empty { text-align: center; padding: 48px 16px; color: var(--muted); }

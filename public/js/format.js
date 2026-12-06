@@ -75,8 +75,11 @@ const WINDOWS = [
   ['thirty_day', '30d'],
 ];
 
-export function usageWindows(usage) {
-  if (!usage || typeof usage !== 'object') return h('span', { class: 'muted', text: '—', title: '暂无用量数据' });
+// pending: usage is still on its way from the gateway, so "no data" would be premature.
+export function usageWindows(usage, pending = false) {
+  if (!usage || typeof usage !== 'object') {
+    return pending ? h('span', { class: 'muted', text: '加载中…' }) : h('span', { class: 'muted', text: '—', title: '暂无用量数据' });
+  }
   const rows = [];
   for (const [key, label] of WINDOWS) {
     const w = usage[key];

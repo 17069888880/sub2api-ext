@@ -63,6 +63,17 @@ export function fakeD1(): { d1: D1Database; sql: DatabaseSync } {
   return { d1: d1 as unknown as D1Database, sql };
 }
 
+// Like a real fetch, a wait ends with the signal's reason when the caller's timeout fires first.
+function wait(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    });
+  });
+}
+
 export type GatewayUserFixture = { id: number; email: string; password: string; role: string; status?: string; totp?: string };
 
 export class FakeGateway {
@@ -72,7 +83,9 @@ export class FakeGateway {
   concurrency: Record<number, number> | 'fail' | 'disabled' = {};
   down = false;
   failAccounts = false;
+  failUsage: boolean | ((ids: number[]) => boolean) = false; // true: every chunk; function: the chunks it picks
   delayMs = 0;
+  hold: ((path: string) => Promise<unknown> | undefined) | null = null; // awaited before answering a call
   turnstile: { siteKey: string; valid: Set<string> } | null = null;
   otherCaptcha: string | null = null; // e.g. 'TENCENT_CAPTCHA_VERIFICATION_FAILED'
   publicDown = false;
@@ -84,7 +97,8 @@ export class FakeGateway {
     const headers = new Headers(init.headers);
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
     this.calls.push({ method, path: url.pathname + url.search, headers, body });
-    if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
+    if (this.delayMs) await wait(this.delayMs, init.signal);
+    await this.hold?.(url.pathname);
     if (this.down) throw new TypeError('fetch failed');
     const ok = (data: unknown) => Response.json({ code: 0, message: 'success', data });
     const err = (status: number, reason = '', message = 'error') => Response.json({ code: status, message, reason }, { status });
@@ -129,6 +143,7 @@ export class FakeGateway {
     if (p === '/api/v1/admin/accounts/usage/batch' && method === 'POST') {
       const ids: number[] = body.account_ids;
       if (!ids.length || ids.length > 100) return err(400);
+      if (typeof this.failUsage === 'function' ? this.failUsage(ids) : this.failUsage) return err(503);
       const usage: Record<string, unknown> = {};
       for (const id of ids) if (this.usage[id]) usage[id] = this.usage[id];
       return ok({ usage, errors: {} });
@@ -151,7 +166,7 @@ export class FakeGateway {
 export const SECRET = 'test-session-secret-0123456789abcdef0123456789';
 export const ORIGIN = 'https://ext.example.test';
 
-export function setup(opts: { now?: () => number; fetch?: FetchFn; timeoutMs?: number } = {}) {
+export function setup(opts: { now?: () => number; fetch?: FetchFn; timeoutMs?: number; refreshTimeoutMs?: number } = {}) {
   const gw = new FakeGateway();
   const { d1, sql } = fakeD1();
   const env: Env = {
@@ -161,7 +176,18 @@ export function setup(opts: { now?: () => number; fetch?: FetchFn; timeoutMs?: n
     GATEWAY_ADMIN_KEY: 'test-admin-key',
     SESSION_SECRET: SECRET,
   };
-  const handle = createApp({ fetch: opts.fetch ?? gw.fetch, now: opts.now, gatewayTimeoutMs: opts.timeoutMs });
+  const background: Promise<unknown>[] = [];
+  const handle = createApp({
+    fetch: opts.fetch ?? gw.fetch,
+    now: opts.now,
+    gatewayTimeoutMs: opts.timeoutMs,
+    refreshTimeoutMs: opts.refreshTimeoutMs,
+    waitUntil: (p) => void background.push(p),
+  });
+  // Waits for everything handed to waitUntil so far (snapshot refreshes).
+  const settle = async () => {
+    while (background.length) await background.shift();
+  };
   const call = async (method: string, path: string, init: { body?: unknown; cookie?: string; headers?: Record<string, string> } = {}) => {
     const headers = new Headers(init.headers);
     if (init.cookie) headers.set('cookie', init.cookie);
@@ -186,7 +212,7 @@ export function setup(opts: { now?: () => number; fetch?: FetchFn; timeoutMs?: n
     for (const a of accountIds) sql.prepare('INSERT INTO member_accounts VALUES (?, ?, ?)').run(lastInsertRowid, a, now);
     return Number(lastInsertRowid);
   };
-  return { gw, env, sql, handle, call, login, addMember };
+  return { gw, env, sql, handle, call, login, addMember, settle };
 }
 
 export function account(id: number, over: Record<string, unknown> = {}) {
