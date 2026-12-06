@@ -1,10 +1,11 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, formatDateTime, formatAgo } from '../dom.js';
-import { templateCandidates, templateLabel } from '../format.js';
+import { templateCandidates, templateLabel, badge } from '../format.js';
 import { confirmDialog as openConfirm } from '../confirm.js';
+import { menuButton } from '../controls.js';
 import { openAssignDialog } from './assign.js';
 
-const COLS = ['邮箱', '备注', '启用', '最后登录', '已分配账号', '允许添加账号', '参照账号', '操作'];
+const COLS = ['成员', '最后登录', '启用', '已分配账号', '允许添加账号', '参照账号', '更多操作'];
 const TEMPLATE_TIP = '新账号的分组、并发等设置会照抄这个账号；代理不照抄，由添加账号的人自己填写';
 
 export function renderMembers(container, ctx) {
@@ -15,6 +16,8 @@ export function renderMembers(container, ctx) {
   let templatesFailed = false;
   const rows = new Map(); // id -> tr
   const dialogs = new Set();
+  const menus = new Map(); // id -> the row's overflow menu, to close one that is open when the page is left
+  const noteTimers = new Map();
 
   const listBox = h('div', {}, h('div', { class: 'card empty', text: '加载中...' }));
   const countEl = h('span', { class: 'page-meta' });
@@ -27,22 +30,25 @@ export function renderMembers(container, ctx) {
   );
 
   /* ---------- add form ---------- */
-  const emailIn = h('input', { class: 'input', id: 'add-email', type: 'email', autocomplete: 'off', placeholder: '成员在网关登录用的邮箱', required: true, inputmode: 'email' });
+  const emailIn = h('input', { class: 'input', id: 'add-email', type: 'email', autocomplete: 'off', placeholder: '成员在网关登录用的邮箱', required: true, inputmode: 'email', 'aria-describedby': 'add-msg' });
   const noteIn = h('input', { class: 'input', id: 'add-note', type: 'text', autocomplete: 'off', placeholder: '可选', maxlength: '200' });
   const addBtn = h('button', { type: 'submit', class: 'btn btn-primary', text: '添加成员' });
+  const addMsg = h('div', { class: 'row-note', id: 'add-msg', role: 'alert' }); // what is wrong with the form, right under it
   const addForm = h('form', { class: 'add-form', novalidate: true },
     h('div', { class: 'field' }, h('label', { for: 'add-email', text: '邮箱' }), emailIn),
     h('div', { class: 'field' }, h('label', { for: 'add-note', text: '备注' }), noteIn),
     addBtn,
   );
+  const addFailed = (msg) => { emailIn.setAttribute('aria-invalid', 'true'); addMsg.textContent = msg; };
+  emailIn.addEventListener('input', () => { emailIn.removeAttribute('aria-invalid'); addMsg.textContent = ''; });
   addForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const email = emailIn.value.trim();
     emailIn.removeAttribute('aria-invalid');
+    addMsg.textContent = '';
     if (!email || !/^[^\s@]+@[^\s@]+$/.test(email)) {
-      emailIn.setAttribute('aria-invalid', 'true');
+      addFailed(email ? '请输入有效的邮箱地址' : '请输入成员的邮箱');
       emailIn.focus();
-      toast(email ? '请输入有效的邮箱地址' : '请输入成员的邮箱', 'error');
       return;
     }
     withBusy(addBtn, async () => {
@@ -57,17 +63,17 @@ export function renderMembers(container, ctx) {
         emailIn.focus();
       } catch (err) {
         if (err.status === 401) return;
-        if (err.status === 409) emailIn.setAttribute('aria-invalid', 'true');
-        toast(`添加成员失败：${err.message}`, 'error');
+        addFailed(`添加成员失败：${err.message}`);
       }
     }, '添加中...');
   });
 
   mount(container,
-    h('div', { class: 'page-head' }, h('h1', { text: '成员管理' }), countEl),
+    h('div', { class: 'page-head' }, h('h1', { text: '成员管理' }), h('div', { class: 'page-tools' }, countEl)),
     h('section', { class: 'card card-pad add-card', 'aria-labelledby': 'add-title' },
       h('h2', { class: 'section-title', id: 'add-title', text: '添加成员' }),
       addForm,
+      addMsg,
       h('p', { class: 'hint', text: '成员使用网关的邮箱和密码登录本后台，只能看到分配给他的账号（名称和邮箱已脱敏）。成员首次登录后会绑定到对应的网关账号，同邮箱的其他网关账号无法再使用该成员身份。' }),
     ),
     listNotes,
@@ -81,20 +87,47 @@ export function renderMembers(container, ctx) {
     return h('span', { class: 'nowrap', title: formatDateTime(ms), text: formatAgo(ms) });
   }
 
+  /**
+   * A short line under one control of a member's row: "已保存" for a moment, or why a change did not
+   * go through (that one stays longer). The space for it is always there, so nothing moves when it shows.
+   */
+  function rowNote(id, key, text, ok) {
+    const find = () => rows.get(id)?.querySelector(`[data-note="${key}"]`);
+    const el = find();
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('ok', ok);
+    clearTimeout(noteTimers.get(`${id}:${key}`));
+    noteTimers.set(`${id}:${key}`, setTimeout(() => { const now = find(); if (now) now.textContent = ''; }, ok ? 2500 : 9000));
+  }
+  const noteSlot = (key) => h('span', { class: 'row-note', role: 'status', dataset: { note: key } });
+
   function renderRow(m) {
     const sw = h('button', {
       type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!m.enabled),
-      'aria-label': `启用 ${m.email}`,
+      'aria-label': `启用 ${m.email}`, dataset: { ctl: 'enabled' },
     });
     sw.addEventListener('click', () => toggleEnabled(m, sw));
 
-    const noteCell = h('td', { 'data-label': COLS[1] }, h('span', { class: m.note ? '' : 'muted', text: m.note || '—' }));
-    const editBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: '编辑备注', onclick: () => editNote(m, noteCell, editBtn) });
-    const assignBtn = h('button', { type: 'button', class: 'btn btn-sm', text: '分配账号', onclick: () => assign(m) });
-    const delBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm btn-link-danger', text: '删除', onclick: () => confirmDelete(m) });
-    const resetBtn = m.bound ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm', text: '重置绑定', onclick: () => confirmResetBinding(m) }) : null;
-    const bindTip = '成员首次登录后会绑定到对应的网关账号';
-    const bindTag = h('span', { class: `bind-tag ${m.bound ? 'bound' : ''}`, title: bindTip, text: m.bound ? '已绑定' : '未绑定' });
+    const noteLine = h('span', { class: 'member-note', text: m.note || '' });
+    const memberCell = h('td', { class: 'td-title', 'data-label': COLS[0] },
+      h('span', { class: 'cell-line member-id' },
+        h('span', { class: 'cell-name', text: m.email }),
+        h('span', { title: '成员首次登录后会绑定到对应的网关账号' }, badge(m.bound ? '已绑定' : '未绑定', m.bound ? 'good' : 'off')),
+      ),
+      noteLine,
+      noteSlot('note'),
+    );
+    const more = menuButton({
+      label: `${m.email} 的更多操作`,
+      items: [
+        { text: '编辑备注', onSelect: () => editNote(m, memberCell, noteLine, more.el) },
+        m.bound && { text: '重置绑定', onSelect: () => confirmResetBinding(m) },
+        { text: '删除', danger: true, onSelect: () => confirmDelete(m) },
+      ],
+    });
+    menus.set(m.id, more);
+    more.el.dataset.ctl = 'more';
 
     const grantSw = h('button', {
       type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!m.can_add_accounts),
@@ -106,17 +139,22 @@ export function renderMembers(container, ctx) {
     templateSel.addEventListener('change', () => changeTemplate(m, grantSw, templateSel));
 
     const tr = h('tr', { dataset: { id: String(m.id) } },
-      h('td', { class: 'td-title', 'data-label': COLS[0] }, h('span', { class: 'cell-name', text: m.email }), ' ', bindTag),
-      noteCell,
-      h('td', { 'data-label': COLS[2] }, h('span', { class: 'switch-wrap' }, sw, h('span', { class: 'muted sw-text', text: m.enabled ? '已启用' : '已禁用' }))),
-      h('td', { 'data-label': COLS[3] }, lastLogin(m)),
-      h('td', { class: 'mono', 'data-label': COLS[4], text: `${(m.account_ids || []).length} 个` }),
-      h('td', { 'data-label': COLS[5] }, h('div', {},
-        h('span', { class: 'switch-wrap' }, grantSw, h('span', { class: 'muted sw-text', text: m.can_add_accounts ? '已允许' : '未允许' })),
-        h('div', { class: 'cell-sub mono', text: `已添加 ${(m.authorized_account_ids || []).length} 个` }),
+      memberCell,
+      h('td', { 'data-label': COLS[1] }, h('div', { class: 'cell-line' }, lastLogin(m))),
+      h('td', { 'data-label': COLS[2] }, h('div', { class: 'cell-stack' },
+        h('span', { class: 'cell-line switch-wrap' }, sw, h('span', { class: 'sw-text', text: m.enabled ? '已启用' : '已禁用' })),
+        noteSlot('enabled'),
       )),
-      h('td', { 'data-label': COLS[6] }, templateSel),
-      h('td', { 'data-label': COLS[7] }, h('div', { class: 'row-actions' }, editBtn, assignBtn, resetBtn, delBtn)),
+      h('td', { 'data-label': COLS[3] }, h('div', { class: 'cell-line' },
+        h('span', { class: 'mono', text: `${(m.account_ids || []).length} 个` }),
+        h('button', { type: 'button', class: 'btn btn-sm', text: '分配账号', 'aria-label': `给 ${m.email} 分配账号`, dataset: { ctl: 'assign' }, onclick: () => assign(m) }),
+      )),
+      h('td', { 'data-label': COLS[4] }, h('div', { class: 'cell-stack' },
+        h('span', { class: 'cell-line switch-wrap' }, grantSw, h('span', { class: 'sw-text', text: m.can_add_accounts ? '已允许' : '未允许' }), h('span', { class: 'quiet mono', text: `已添加 ${(m.authorized_account_ids || []).length} 个` })),
+        noteSlot('grant'),
+      )),
+      h('td', { 'data-label': COLS[5] }, h('div', { class: 'cell-stack' }, templateSel, noteSlot('template'))),
+      h('td', { class: 'td-menu', 'data-label': COLS[6] }, more.el),
     );
     const old = rows.get(m.id);
     if (old && old.parentNode) old.replaceWith(tr);
@@ -166,17 +204,21 @@ export function renderMembers(container, ctx) {
       return;
     }
     mount(listBox, h('div', { class: 'card table-wrap' },
-      h('table', { class: 'data stack wide' },
-        h('thead', {}, h('tr', {}, COLS.map((c) => h('th', { scope: 'col', text: c })))),
+      h('table', { class: 'data stack' },
+        h('thead', {}, h('tr', {}, COLS.map((c, i) => h('th', { scope: 'col' }, i === COLS.length - 1 ? h('span', { class: 'sr-only', text: c }) : c)))),
         h('tbody', {}, members.map(renderRow)),
       ),
     ));
   }
 
+  /** Redraws one member's row; the control that had the keyboard focus (data-ctl) gets it back. */
   function replaceMember(updated) {
     const i = members.findIndex((x) => x.id === updated.id);
     if (i >= 0) members[i] = updated;
+    const old = rows.get(updated.id);
+    const held = old && old.contains(document.activeElement) ? document.activeElement.dataset.ctl : null;
     renderRow(updated);
+    if (held) rows.get(updated.id).querySelector(`[data-ctl="${held}"]`)?.focus();
   }
 
   /* ---------- actions ---------- */
@@ -184,6 +226,7 @@ export function renderMembers(container, ctx) {
     if (sw.disabled) return;
     const next = !m.enabled;
     const label = sw.parentNode.querySelector('.sw-text');
+    const held = document.activeElement === sw;
     // Optimistic: flip immediately, lock until the server answers.
     sw.setAttribute('aria-checked', String(next));
     label.textContent = next ? '已启用' : '已禁用';
@@ -194,20 +237,18 @@ export function renderMembers(container, ctx) {
       const { member } = await Api.updateMember(m.id, { enabled: next });
       if (!alive) return;
       replaceMember(member);
-      toast(next ? `已启用 ${member.email}。` : `已禁用 ${member.email}，对方将无法再查看账号。`, 'success');
+      rowNote(m.id, 'enabled', next ? '已保存' : '已保存，对方无法再查看账号', true);
     } catch (err) {
-      sw.setAttribute('aria-checked', String(m.enabled));
-      label.textContent = m.enabled ? '已启用' : '已禁用';
-      sw.disabled = false;
-      sw.classList.remove('pending');
-      sw.removeAttribute('aria-busy');
-      if (err.status === 401) return;
-      toast(`${next ? '启用' : '禁用'}失败，已恢复原状态：${err.message}`, 'error');
+      if (!alive) return;
+      const current = members.find((x) => x.id === m.id);
+      if (current) renderRow(current); // back to what the server last told us
+      if (err.status !== 401) rowNote(m.id, 'enabled', `没保存：${err.message}`, false);
     }
+    if (held) rows.get(m.id)?.querySelector('[data-ctl="enabled"]')?.focus();
   }
 
   /* "允许添加账号" + "参照账号": saved together; both controls stay locked until the server answers. */
-  async function saveGrant(m, patch, sw, sel, text) {
+  async function saveGrant(m, patch, sw, sel, key) {
     const refocus = document.activeElement === sw ? 'grant' : document.activeElement === sel ? 'template' : null;
     const tr = rows.get(m.id);
     if (tr) tr.dataset.saving = '1';
@@ -217,12 +258,12 @@ export function renderMembers(container, ctx) {
       const { member } = await Api.updateMember(m.id, patch);
       if (!alive) return;
       replaceMember(member);
-      toast(text.ok(member), 'success');
+      rowNote(m.id, key, '已保存', true);
     } catch (err) {
       if (!alive) return;
       const current = members.find((x) => x.id === m.id);
       if (current) renderRow(current); // back to what the server last told us
-      if (err.status !== 401) toast(`${text.fail}：${err.message}`, 'error');
+      if (err.status !== 401) rowNote(m.id, key, `没保存：${err.message}`, false);
     }
     // The row was redrawn: put the keyboard focus back on the control that was used.
     if (refocus) rows.get(m.id)?.querySelector(`[data-ctl="${refocus}"]`)?.focus();
@@ -233,50 +274,39 @@ export function renderMembers(container, ctx) {
     const next = !m.can_add_accounts;
     const patch = { can_add_accounts: next };
     if (next) {
+      let why = '';
       if (!sel.value) {
-        if (templates === null) {
-          toast(templatesFailed ? '参照账号列表没有加载出来，请先点列表上方的「重试」。' : '参照账号列表还在加载，请稍候再试。', 'error');
-        } else if (!templates.length) {
-          toast('网关里还没有可以参照的 Anthropic OAuth 账号，暂时无法开启。', 'error');
-        } else {
-          sel.setAttribute('aria-invalid', 'true');
-          sel.focus();
-          toast('请先选择参照账号，再打开开关。', 'error');
-        }
-        return;
-      }
-      if (templates !== null && !templates.some((a) => String(a.id) === sel.value)) {
+        if (templates === null) why = templatesFailed ? '参照账号列表没有加载出来，请先点列表上方的「重试」' : '参照账号列表还在加载，请稍候再试';
+        else if (!templates.length) why = '网关里还没有可以参照的 Anthropic OAuth 账号，暂时无法开启';
+        else { why = '请先选择参照账号，再打开开关'; sel.setAttribute('aria-invalid', 'true'); sel.focus(); }
+      } else if (templates !== null && !templates.some((a) => String(a.id) === sel.value)) {
+        why = '原来的参照账号已经不能用了，请先重新选择一个';
         sel.focus();
-        toast('原来的参照账号已经不能用了，请先重新选择一个。', 'error');
-        return;
       }
+      if (why) return rowNote(m.id, 'grant', why, false);
       // The switch and the template go in one request: the server needs a template to turn this on.
       patch.add_template_account_id = Number(sel.value);
     }
     // Turning it off sends the switch alone: that must work even when the template is gone.
     sw.setAttribute('aria-checked', String(next));
     sw.parentNode.querySelector('.sw-text').textContent = next ? '已允许' : '未允许';
-    saveGrant(m, patch, sw, sel, {
-      ok: (member) => (next ? `已允许 ${member.email} 添加账号。` : `已关闭 ${member.email} 的添加账号权限。`),
-      fail: `${next ? '开启' : '关闭'}失败，已恢复原状态`,
-    });
+    return saveGrant(m, patch, sw, sel, 'grant');
   }
 
   function changeTemplate(m, sw, sel) {
     const id = Number(sel.value);
     if (!sel.value || !Number.isSafeInteger(id)) return;
-    saveGrant(m, { can_add_accounts: !!m.can_add_accounts, add_template_account_id: id }, sw, sel, {
-      ok: (member) => `已保存 ${member.email} 的参照账号。`,
-      fail: '保存参照账号失败，已恢复原选择',
-    });
+    saveGrant(m, { can_add_accounts: !!m.can_add_accounts, add_template_account_id: id }, sw, sel, 'template');
   }
 
-  function editNote(m, cell, editBtn) {
-    editBtn.disabled = true;
-    const input = h('input', { class: 'input', type: 'text', value: m.note || '', maxlength: '200', 'aria-label': `${m.email} 的备注` });
+  /** The note is edited in place, under the email; opener: the menu button, which gets the focus back. */
+  function editNote(m, cell, line, opener) {
+    if (cell.querySelector('.note-edit')) return;
+    const input = h('input', { class: 'input', type: 'text', value: m.note || '', maxlength: '200', placeholder: '备注', 'aria-label': `${m.email} 的备注` });
     const save = h('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '保存' });
     const cancel = h('button', { type: 'button', class: 'btn btn-sm', text: '取消' });
-    const done = () => renderRow(members.find((x) => x.id === m.id) || m);
+    const box = h('div', { class: 'note-edit' }, input, save, cancel);
+    const done = () => { box.remove(); line.hidden = false; opener.focus(); };
     const doSave = () => withBusy(save, async () => {
       cancel.disabled = true;
       input.disabled = true;
@@ -284,12 +314,13 @@ export function renderMembers(container, ctx) {
         const { member } = await Api.updateMember(m.id, { note: input.value.trim() });
         if (!alive) return;
         replaceMember(member);
-        toast('备注已保存。', 'success');
+        rowNote(m.id, 'note', '已保存', true);
+        rows.get(m.id)?.querySelector('[data-ctl="more"]')?.focus();
       } catch (err) {
         cancel.disabled = false;
         input.disabled = false;
         if (err.status === 401) return;
-        toast(`保存备注失败：${err.message}`, 'error');
+        rowNote(m.id, 'note', `没保存：${err.message}`, false);
         input.focus();
       }
     }, '保存中...');
@@ -299,7 +330,8 @@ export function renderMembers(container, ctx) {
       if (e.key === 'Enter') { e.preventDefault(); doSave(); }
       if (e.key === 'Escape') { e.preventDefault(); done(); }
     });
-    mount(cell, h('div', { class: 'note-edit' }, input, save, cancel));
+    line.hidden = true;
+    line.after(box);
     input.focus();
     input.select();
   }
@@ -358,8 +390,7 @@ export function renderMembers(container, ctx) {
       renderList();
     } catch (err) {
       if (!alive || err.status === 401) return;
-      toast(`成员列表加载失败：${err.message}`, 'error');
-      mount(listBox, h('div', { class: 'card load-error' },
+      mount(listBox, h('div', { class: 'card load-error', role: 'alert' },
         h('p', { text: `成员列表加载失败：${err.message}` }),
         h('button', { type: 'button', class: 'btn btn-primary', text: '重试', onclick: (e) => withBusy(e.currentTarget, load, '加载中...') }),
       ));
@@ -395,6 +426,8 @@ export function renderMembers(container, ctx) {
 
   return () => {
     alive = false;
+    noteTimers.forEach((t) => clearTimeout(t));
+    menus.forEach((m) => m.close());
     dialogs.forEach((d) => { if (d.open) d.close(); d.remove(); });
   };
 }

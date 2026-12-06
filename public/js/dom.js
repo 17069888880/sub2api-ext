@@ -28,6 +28,30 @@ function append(el, children) {
   }
 }
 
+/* ---------- icons ----------
+ * Drawn here as inline SVG (no asset files): 20 x 20, stroked in the current text colour. */
+
+const SVG = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  refresh: ['M16.2 10a6.2 6.2 0 1 1-1.82-4.38', 'M16.4 3.4v3.3h-3.3'],
+  more: ['M4.6 10h.01', 'M10 10h.01', 'M15.4 10h.01'],
+  chevron: ['M5.5 8l4.5 4.5L14.5 8'],
+  plus: ['M10 4.5v11', 'M4.5 10h11'],
+  search: ['M8.8 14.1a5.3 5.3 0 1 0 0-10.6 5.3 5.3 0 0 0 0 10.6z', 'M12.8 12.8l3.7 3.7'],
+};
+
+export function icon(name) {
+  const svg = document.createElementNS(SVG, 'svg');
+  const attrs = { class: `icon icon-${name}`, viewBox: '0 0 20 20', width: '20', height: '20', fill: 'none', stroke: 'currentColor', 'stroke-width': name === 'more' ? '2.4' : '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' };
+  for (const [k, v] of Object.entries(attrs)) svg.setAttribute(k, v);
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS(SVG, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
 export function clear(el) {
   while (el.firstChild) el.removeChild(el.firstChild);
   return el;
@@ -109,24 +133,28 @@ export function toMs(v) {
   return Number.isNaN(t) ? null : t;
 }
 
-/** "2天 3小时" / "3小时 5分" / "5分 20秒" / "20秒" */
-export function formatDuration(ms) {
+/**
+ * Time left in words: "2 天 3 小时" / "3 小时 5 分" / "12 分钟" / "不到 1 分钟".
+ * seconds: count the last ten minutes down to the second ("9 分 20 秒", "20 秒"), for a deadline someone is watching.
+ */
+export function formatDuration(ms, { seconds = false } = {}) {
   const s = Math.max(0, Math.round(ms / 1000));
   const d = Math.floor(s / 86400);
   const hh = Math.floor((s % 86400) / 3600);
   const mm = Math.floor((s % 3600) / 60);
   const ss = s % 60;
-  if (d > 0) return hh ? `${d}天 ${hh}小时` : `${d}天`;
-  if (hh > 0) return mm ? `${hh}小时 ${mm}分` : `${hh}小时`;
-  if (mm > 0) return mm >= 10 || !ss ? `${mm}分` : `${mm}分 ${ss}秒`;
-  return `${ss}秒`;
+  if (d > 0) return hh ? `${d} 天 ${hh} 小时` : `${d} 天`;
+  if (hh > 0) return mm ? `${hh} 小时 ${mm} 分` : `${hh} 小时`;
+  if (seconds && mm < 10) {
+    if (!mm) return `${ss} 秒`;
+    return ss ? `${mm} 分 ${ss} 秒` : `${mm} 分钟`;
+  }
+  return mm > 0 ? `${mm} 分钟` : '不到 1 分钟';
 }
 
 export function formatAgo(ms) {
-  const diff = Date.now() - ms;
-  if (diff < 5000) return '刚刚';
-  const s = Math.floor(diff / 1000);
-  if (s < 60) return `${s} 秒前`;
+  const s = Math.floor((Date.now() - ms) / 1000);
+  if (s < 60) return '刚刚';
   const m = Math.floor(s / 60);
   if (m < 60) return `${m} 分钟前`;
   const hrs = Math.floor(m / 60);
@@ -142,19 +170,20 @@ export function formatDateTime(ms) {
 
 /* ---------- live relative-time elements ----------
  * Elements with data-until (ms) and data-fmt ("left" | "reset" | "recover") or data-since (ms)
- * are re-rendered every second by tickLive(). */
+ * are kept current by tickLive(), which runs every second. */
 
 export function liveText(el) {
+  let text;
   if (el.dataset.since) {
-    el.textContent = `${el.dataset.prefix || ''}${formatAgo(Number(el.dataset.since))}`;
-    return;
+    text = `${el.dataset.prefix || ''}${formatAgo(Number(el.dataset.since))}`;
+  } else {
+    const left = Number(el.dataset.until) - Date.now();
+    const fmt = el.dataset.fmt;
+    if (fmt === 'reset') text = left > 0 ? `${formatDuration(left)}后重置` : '即将重置';
+    else if (fmt === 'recover') text = left > 0 ? `${formatDuration(left)}后恢复` : '即将恢复';
+    else text = left > 0 ? formatDuration(left, { seconds: true }) : '—';
   }
-  const until = Number(el.dataset.until);
-  const left = until - Date.now();
-  const fmt = el.dataset.fmt;
-  if (fmt === 'reset') el.textContent = left > 0 ? `${formatDuration(left)}后重置` : '即将重置';
-  else if (fmt === 'recover') el.textContent = left > 0 ? `预计 ${formatDuration(left)} 后恢复` : '即将恢复';
-  else el.textContent = left > 0 ? formatDuration(left) : '—';
+  if (el.textContent !== text) el.textContent = text; // most ticks change nothing: leave the node alone then
 }
 
 export function tickLive(root = document) {

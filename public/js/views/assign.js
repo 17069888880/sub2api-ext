@@ -1,6 +1,6 @@
 import { Api } from '../api.js';
 import { h, mount, toast, withBusy } from '../dom.js';
-import { platformLabel, platformType, STATUS_LABELS } from '../format.js';
+import { platformLabel, platformType, statusPill } from '../format.js';
 
 /** Opens the account assignment panel for a member. onSaved(member) runs after a successful save. */
 export function openAssignDialog(member, onSaved) {
@@ -17,6 +17,7 @@ export function openAssignDialog(member, onSaved) {
   const list = h('ul', { class: 'assign-list', 'aria-label': '账号列表' });
   const state = h('div', { class: 'assign-state', role: 'status', text: '加载中...' });
   const counter = h('span', { class: 'grow', 'aria-live': 'polite' });
+  const errorBox = h('div', { class: 'form-error dlg-error', role: 'alert', hidden: true }); // in the dialog: a toast would sit behind it
   const cancelBtn = h('button', { type: 'button', class: 'btn', text: '取消' });
   const saveBtn = h('button', { type: 'button', class: 'btn btn-primary', text: '保存', disabled: true });
 
@@ -29,6 +30,7 @@ export function openAssignDialog(member, onSaved) {
     allRow,
     state,
     list,
+    errorBox,
     h('div', { class: 'dlg-foot' }, counter, cancelBtn, saveBtn),
   );
 
@@ -53,14 +55,13 @@ export function openAssignDialog(member, onSaved) {
     });
     mount(list, filtered.map((a) => {
       const cb = h('input', { type: 'checkbox', checked: selected.has(a.id), dataset: { id: String(a.id) } });
-      const st = STATUS_LABELS[a.status] ? a.status : 'disabled';
       return h('li', {}, h('label', {},
         cb,
         h('div', {},
           h('div', { class: 'a-name', text: `${a.name || '—'}` }),
           h('div', { class: 'a-sub', text: `${a.email || '无邮箱'} · ${platformType(a)} · ID ${a.id}` }),
         ),
-        h('span', { class: `badge st-${st}`, text: STATUS_LABELS[a.status] || '未知' }),
+        statusPill(a.status),
       ));
     }));
     if (!accounts.length) { state.hidden = false; state.textContent = '网关中还没有账号。'; }
@@ -92,6 +93,7 @@ export function openAssignDialog(member, onSaved) {
 
   saveBtn.addEventListener('click', () => withBusy(saveBtn, async () => {
     cancelBtn.disabled = true;
+    errorBox.hidden = true;
     const ids = [...selected].sort((a, b) => a - b);
     try {
       const res = await Api.assignAccounts(member.id, ids);
@@ -104,7 +106,8 @@ export function openAssignDialog(member, onSaved) {
     } catch (err) {
       cancelBtn.disabled = false;
       if (err.status === 401) { close(); return; }
-      toast(`保存分配失败：${err.message}`, 'error');
+      errorBox.textContent = `保存分配失败：${err.message}`;
+      errorBox.hidden = false;
     }
   }, '保存中...'));
 
@@ -123,7 +126,6 @@ export function openAssignDialog(member, onSaved) {
     } catch (err) {
       if (err.status === 401) { close(); return; }
       if (!dlg.isConnected) return;
-      toast(`账号列表加载失败：${err.message}`, 'error');
       mount(state,
         h('p', { text: `账号列表加载失败：${err.message}` }),
         h('button', { type: 'button', class: 'btn btn-primary', text: '重试', onclick: (e) => withBusy(e.currentTarget, load, '加载中...') }),

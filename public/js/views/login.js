@@ -188,11 +188,9 @@ export function renderLogin(container, ctx) {
             totp.setAttribute('aria-invalid', 'true');
             totp.focus();
             showError(err.message || '验证码不正确，请重新输入。');
-            toast(`登录失败：${err.message || '验证码不正确，请重新输入。'}`, 'error');
           } else {
             if (usedToken) resetCaptcha(); // token consumed; a fresh one is ready if the user goes back
             setTotpMode(true);
-            toast('请输入两步验证码以完成登录。', 'info');
           }
           return;
         }
@@ -201,13 +199,11 @@ export function renderLogin(container, ctx) {
           if (needTotp) setTotpMode(false);
           resetCaptcha();
           showError(err.message || '人机验证没有通过，请重新验证后再登录。');
-          toast(`登录失败：${err.message || '人机验证没有通过，请重新验证后再登录。'}`, 'error');
           return;
         }
         if (usedToken) resetCaptcha();
         if (err.status === 401 && needTotp) { totp.value = ''; totp.focus(); }
         showError(err.message);
-        toast(`登录失败：${err.message}`, 'error');
       }
     }, '登录中...').finally(() => { busy = false; updateSubmit(); });
   });
