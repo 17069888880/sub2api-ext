@@ -11,6 +11,7 @@ export type MemberRecord = {
   last_login_at: number | null;
   can_add_accounts: number;
   add_template_account_id: number | null;
+  add_concurrency: number;
 };
 
 // How an account got into a member's list: assigned by an admin, or added by the member through OAuth.
@@ -26,6 +27,7 @@ export type Member = {
   account_ids: number[];
   can_add_accounts: boolean;
   add_template_account_id: number | null;
+  add_concurrency: number; // concurrency of the accounts this member adds
   authorized_account_ids: number[]; // the subset of account_ids the member added themselves
 };
 
@@ -40,6 +42,7 @@ export type OauthFlow = {
   gateway_session_id: string;
   template_account_id: number;
   proxy_id: number | null;
+  concurrency: number | null; // decided at start; null on a flow started before that was so
   created_at: number;
   expires_at: number;
 };
@@ -76,8 +79,8 @@ export const OAUTH_CLAIM_ACTIVE_MS = 3 * 60 * 1000;
 // read early: the gateway may have completed the earlier create only afterwards.
 export const OAUTH_RECENT_FINISH_MS = 10 * 60 * 1000;
 
-const MEMBER_COLS = 'id, email, note, enabled, gateway_user_id, last_login_at, can_add_accounts, add_template_account_id';
-const FLOW_COLS = 'id, uid, email, member_id, gateway_session_id, template_account_id, proxy_id, created_at, expires_at';
+const MEMBER_COLS = 'id, email, note, enabled, gateway_user_id, last_login_at, can_add_accounts, add_template_account_id, add_concurrency';
+const FLOW_COLS = 'id, uid, email, member_id, gateway_session_id, template_account_id, proxy_id, concurrency, created_at, expires_at';
 
 export class Db {
   constructor(private readonly d1: D1Database) {}
@@ -129,7 +132,14 @@ export class Db {
   // undefined leaves a field as it is; addTemplateAccountId: null clears the template.
   async updateMember(
     id: number,
-    patch: { note?: string; enabled?: boolean; resetBinding?: boolean; canAddAccounts?: boolean; addTemplateAccountId?: number | null },
+    patch: {
+      note?: string;
+      enabled?: boolean;
+      resetBinding?: boolean;
+      canAddAccounts?: boolean;
+      addTemplateAccountId?: number | null;
+      addConcurrency?: number;
+    },
     now: number,
   ): Promise<void> {
     const flag = (v: boolean | undefined) => (v === undefined ? null : v ? 1 : 0);
@@ -139,6 +149,7 @@ export class Db {
            gateway_user_id = CASE WHEN ? THEN NULL ELSE gateway_user_id END,
            can_add_accounts = COALESCE(?, can_add_accounts),
            add_template_account_id = CASE WHEN ? THEN ? ELSE add_template_account_id END,
+           add_concurrency = COALESCE(?, add_concurrency),
            updated_at = ? WHERE id = ?`,
       )
       .bind(
@@ -148,6 +159,7 @@ export class Db {
         flag(patch.canAddAccounts),
         patch.addTemplateAccountId === undefined ? 0 : 1,
         patch.addTemplateAccountId ?? null,
+        patch.addConcurrency ?? null,
         now,
         id,
       )
@@ -198,7 +210,7 @@ export class Db {
   // activateOauthFlow the slot has no gateway session and is 'failed', i.e. unusable by finish;
   // a slot whose start never came back (the Worker was cut off) is dropped after OAUTH_RESERVATION_MS.
   async reserveOauthFlow(
-    f: { id: string; uid: number; email: string; memberId: number | null; templateAccountId: number },
+    f: { id: string; uid: number; email: string; memberId: number | null; templateAccountId: number; concurrency: number },
     now: number,
   ): Promise<{ attemptId: number; attempts: number; issued: number }> {
     const since = now - OAUTH_START_WINDOW_MS;
@@ -209,10 +221,10 @@ export class Db {
       this.d1.prepare('INSERT INTO oauth_start_attempts (uid, at) VALUES (?, ?) RETURNING id').bind(f.uid, now),
       this.d1
         .prepare(
-          `INSERT INTO oauth_flows (id, uid, email, member_id, gateway_session_id, template_account_id, state, created_at, expires_at)
-           VALUES (?, ?, ?, ?, '', ?, 'failed', ?, ?)`,
+          `INSERT INTO oauth_flows (id, uid, email, member_id, gateway_session_id, template_account_id, concurrency, state, created_at, expires_at)
+           VALUES (?, ?, ?, ?, '', ?, ?, 'failed', ?, ?)`,
         )
-        .bind(f.id, f.uid, f.email, f.memberId, f.templateAccountId, now, now + OAUTH_FLOW_TTL_MS),
+        .bind(f.id, f.uid, f.email, f.memberId, f.templateAccountId, f.concurrency, now, now + OAUTH_FLOW_TTL_MS),
       this.d1.prepare('SELECT COUNT(*) AS n FROM oauth_start_attempts WHERE uid = ? AND at > ?').bind(f.uid, since),
       this.d1.prepare('SELECT COUNT(*) AS n FROM oauth_flows WHERE uid = ? AND created_at > ?').bind(f.uid, since),
     ]);
@@ -487,6 +499,7 @@ function toMember(m: MemberRecord, accounts: Map<number, AccountOrigin>): Member
     account_ids: [...accounts.keys()],
     can_add_accounts: m.can_add_accounts === 1,
     add_template_account_id: m.add_template_account_id,
+    add_concurrency: m.add_concurrency,
     authorized_account_ids: [...accounts].filter(([, origin]) => origin === 'authorized').map(([id]) => id),
   };
 }

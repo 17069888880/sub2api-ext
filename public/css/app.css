@@ -478,9 +478,26 @@ table.data td.td-menu { width: 1%; text-align: right; }
 .note-edit .input { flex: 1 1 160px; min-width: 120px; }
 .row-note { display: block; min-height: 18px; margin-top: 4px; font-size: 12px; line-height: 18px; }
 .row-note:empty::before { content: none; }
-select.tpl-select { width: 210px; font-size: 13px; }
-/* with its seven columns the members table turns into one card per member earlier than a phone */
-@media (max-width: 1100px) {
+select.tpl-select { width: 280px; font-size: 13px; }
+/* a number field for the concurrency: narrow, no spinner (the arrow keys still step it) */
+.conc-input { width: 72px; text-align: center; font-family: var(--mono); font-variant-numeric: tabular-nums; -moz-appearance: textfield; appearance: textfield; }
+.conc-input::-webkit-inner-spin-button, .conc-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.field > .conc-input { width: 96px; }
+.conc-cell { width: 100px; } /* a fixed width, so a note under the field wraps here instead of widening the column */
+.row-note.idle { color: var(--text-2); }
+.row-note.idle::before { content: none; }
+/* what a template contributes, under the select that picks it */
+.tpl-sum { margin-top: 6px; color: var(--text-2); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.tpl-sum:empty { display: none; }
+td .tpl-sum { max-width: 280px; margin-top: 0; }
+.tpl-more { padding-left: 10px; border-left: 2px solid var(--hairline); margin: 2px 0; }
+.tpl-warn, .tpl-fail { color: var(--text); }
+.tpl-warn::before, .tpl-fail::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--warn); vertical-align: 1px; }
+.tpl-fail::before { background: var(--crit); }
+.tpl-skel { width: 200px; max-width: 100%; height: 12px; margin: 4px 0; }
+.tpl-sum .link-btn { font-size: inherit; }
+/* with its eight columns the members table turns into one card per member where the account list does */
+@media (max-width: 1239px) {
   .table-wrap { padding: 0; background: none; }
   table.data.stack, table.data.stack tbody, table.data.stack tr, table.data.stack td { display: block; width: 100%; }
   table.data.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
@@ -494,6 +511,8 @@ select.tpl-select { width: 210px; font-size: 13px; }
   /* in a card the line under a control would leave gaps: a note sits beside its control, a long one wraps under it */
   .cell-stack { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
   .cell-stack .row-note { min-height: 0; margin: 0; }
+  td .tpl-sum { max-width: none; margin-top: 4px; }
+  .conc-cell { width: auto; }
   table.data.stack td.td-title .row-note:empty { display: none; }
   select.tpl-select { width: 100%; max-width: 360px; min-width: 0; }
 }

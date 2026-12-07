@@ -2,6 +2,7 @@ import { Api } from '../api.js';
 import { h, mount, toast, withBusy, toMs, liveText } from '../dom.js';
 import { templateCandidates, templateLabel } from '../format.js';
 import { PROTOCOLS, parseProxy, proxyProblem, buildProxy, describeProxyTest } from '../proxy.js';
+import { templateSummaryBox } from '../template-summary.js';
 
 // A remaining time outside (0, 1 h] means this device's clock is off: no countdown then, the server decides.
 const MAX_PLAUSIBLE_TTL_MS = 60 * 60_000;
@@ -63,8 +64,18 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
   const errorBox = h('div', { class: 'form-error', role: 'alert', hidden: true });
 
   /* ---------- step 1: what will happen, the template (admins), the proxy ---------- */
-  const templateSel = h('select', { class: 'input', id: 'oauth-template', 'aria-describedby': 'oauth-template-hint', disabled: true },
+  const templateSel = h('select', { class: 'input', id: 'oauth-template', 'aria-describedby': 'oauth-template-hint oauth-template-sum', disabled: true },
     h('option', { value: '', text: '加载中...' }));
+  // Under the select: what the chosen account contributes. Until one is chosen, a line that says how it works.
+  const templateHint = h('span', { class: 'hint', id: 'oauth-template-hint', text: '新账号的分组等设置会照抄这个账号；代理和并发不照抄，在下面单独填写。' });
+  const templateSum = templateSummaryBox();
+  templateSum.el.id = 'oauth-template-sum';
+  function showTemplate() {
+    templateHint.hidden = Boolean(chosen);
+    templateSum.show(chosen ? Number(chosen) : null);
+  }
+  // Admins only: the concurrency of the new account is its own number, not the template's.
+  const concIn = h('input', { class: 'input conc-input', id: 'oauth-concurrency', type: 'number', min: '1', max: '100', step: '1', inputmode: 'numeric', autocomplete: 'off', value: '4', 'aria-describedby': 'oauth-concurrency-hint' });
   const templateState = h('div', { class: 'hint error', role: 'status' });
   // The proxy is never copied from the template: whoever adds the account enters one, or says "none".
   const proxyOn = h('input', { type: 'radio', class: 'seg-input', name: 'oauth-proxy-mode', id: 'oauth-proxy-on', value: 'on', checked: true });
@@ -102,8 +113,14 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     isAdmin && h('div', { class: 'field' },
       h('label', { for: 'oauth-template', text: '参照账号' }),
       templateSel,
-      h('span', { class: 'hint', id: 'oauth-template-hint', text: '新账号的分组、并发等设置会照抄这个账号；代理不照抄，在下面单独填写。' }),
+      templateHint,
+      templateSum.el,
       templateState,
+    ),
+    isAdmin && h('div', { class: 'field' },
+      h('label', { for: 'oauth-concurrency', text: '并发' }),
+      concIn,
+      h('span', { class: 'hint', id: 'oauth-concurrency-hint', text: '新账号同时处理的请求数上限，1 到 100。' }),
     ),
     h('fieldset', { class: 'choice' },
       h('legend', { text: '代理' }),
@@ -277,6 +294,13 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
         return showError('请先选择参照账号');
       }
       body.template_account_id = id;
+      const conc = concIn.value.trim();
+      if (!/^\d+$/.test(conc) || Number(conc) < 1 || Number(conc) > 100) {
+        concIn.setAttribute('aria-invalid', 'true');
+        if (step === 1) concIn.focus();
+        return showError('并发需要是 1 到 100 之间的整数');
+      }
+      body.concurrency = Number(conc);
     }
     // The server wants the key from admins and members alike: a proxy string, or null for an explicit "none".
     if (proxyOn.checked) {
@@ -461,7 +485,8 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
     generate(regenBtn);
   });
   codeIn.addEventListener('input', () => { codeIn.removeAttribute('aria-invalid'); markStep(); });
-  templateSel.addEventListener('change', () => { chosen = templateSel.value; templateSel.removeAttribute('aria-invalid'); });
+  templateSel.addEventListener('change', () => { chosen = templateSel.value; templateSel.removeAttribute('aria-invalid'); showTemplate(); });
+  concIn.addEventListener('input', () => concIn.removeAttribute('aria-invalid'));
   // What was entered stays in the (hidden) fields, so switching back to "使用代理" brings it back.
   const syncProxy = () => {
     proxyBox.hidden = !proxyOn.checked;
@@ -515,6 +540,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
       if (errorBox.textContent === LIST_NOT_READY) showError(''); // it is there now
       if (!templates.length) {
         chosen = '';
+        showTemplate();
         mount(templateSel, h('option', { value: '', text: '没有可用的账号' }));
         mount(templateState, '网关里还没有可以参照的 Anthropic OAuth 账号，请先在网关后台添加一个。');
         if (retried) cancelBtn.focus();
@@ -529,6 +555,7 @@ export function openAddAccountDialog(user, { resume = null, onAdded = () => {}, 
       );
       if (chosen) templateSel.value = chosen;
       templateSel.disabled = false;
+      showTemplate();
       if (lost) mount(templateState, '之前选的参照账号现在不能用了，请重新选择。');
       if (moveFocus && step === 1 && !busy) firstToFill().focus();
     } catch (err) {

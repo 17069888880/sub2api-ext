@@ -3,10 +3,13 @@ import { h, mount, toast, withBusy, toMs, formatDateTime, formatAgo } from '../d
 import { templateCandidates, templateLabel, badge } from '../format.js';
 import { confirmDialog as openConfirm } from '../confirm.js';
 import { menuButton } from '../controls.js';
+import { templateSummaryBox } from '../template-summary.js';
 import { openAssignDialog } from './assign.js';
 
-const COLS = ['成员', '最后登录', '启用', '已分配账号', '允许添加账号', '参照账号', '更多操作'];
-const TEMPLATE_TIP = '新账号的分组、并发等设置会照抄这个账号；代理不照抄，由添加账号的人自己填写';
+const COLS = ['成员', '最后登录', '启用', '已分配账号', '允许添加账号', '参照账号', '并发', '更多操作'];
+const TEMPLATE_TIP = '新账号的分组等设置会照抄这个账号；代理和并发不照抄：代理由添加账号的人填写，并发在旁边单独填写';
+const CONCURRENCY_RANGE = '并发需要是 1 到 100 之间的整数';
+const DEFAULT_CONCURRENCY = 4;
 
 export function renderMembers(container, ctx) {
   let alive = true;
@@ -23,7 +26,7 @@ export function renderMembers(container, ctx) {
   const countEl = h('span', { class: 'page-meta' });
   const templateError = h('p', { class: 'hint error', role: 'status', hidden: true });
   const listNotes = h('div', { class: 'list-notes', hidden: true },
-    h('p', { class: 'hint', text: '打开「允许添加账号」后，成员可以自己授权添加 Claude 账号，添加的账号会直接出现在他的账号列表里。新账号的分组、并发等设置会照抄给他选的「参照账号」；代理不照抄，由添加账号的人在添加时自己填写。' }),
+    h('p', { class: 'hint', text: '打开「允许添加账号」后，成员可以自己授权添加 Claude 账号，添加的账号会直接出现在他的账号列表里。新账号的分组等设置会照抄给他选的「参照账号」；代理和并发不照抄：代理由添加账号的人在添加时填写，并发在这里单独填写。' }),
     // An admin's own flag is false only when the server has no key for this feature.
     ctx.user.can_add_accounts === false && h('p', { class: 'hint', text: '「添加账号」功能还没有开通：服务器没有配置 GATEWAY_OAUTH_KEY。开通前无法打开开关或更换参照账号。' }),
     templateError,
@@ -97,10 +100,12 @@ export function renderMembers(container, ctx) {
     if (!el) return;
     el.textContent = text;
     el.classList.toggle('ok', ok);
+    el.classList.remove('idle');
     clearTimeout(noteTimers.get(`${id}:${key}`));
-    noteTimers.set(`${id}:${key}`, setTimeout(() => { const now = find(); if (now) now.textContent = ''; }, ok ? 2500 : 9000));
+    noteTimers.set(`${id}:${key}`, setTimeout(() => { const now = find(); if (now) { now.textContent = now.dataset.idle || ''; now.classList.add('idle'); } }, ok ? 2500 : 9000));
   }
-  const noteSlot = (key) => h('span', { class: 'row-note', role: 'status', dataset: { note: key } });
+  /** idle: what the line says while it has nothing to report (a quiet fact about the control above it). */
+  const noteSlot = (key, idle = '') => h('span', { class: 'row-note idle', role: 'status', dataset: { note: key, idle }, text: idle });
 
   function renderRow(m) {
     const sw = h('button', {
@@ -136,7 +141,17 @@ export function renderMembers(container, ctx) {
     const templateSel = h('select', { class: 'input tpl-select', 'aria-label': `${m.email} 的参照账号`, title: TEMPLATE_TIP, dataset: { ctl: 'template' } });
     fillTemplateSelect(templateSel, m);
     grantSw.addEventListener('click', () => toggleGrant(m, grantSw, templateSel));
-    templateSel.addEventListener('change', () => changeTemplate(m, grantSw, templateSel));
+    // What the chosen template contributes, under its select; shown for a new choice at once, before it is saved.
+    const summary = templateSummaryBox();
+    summary.show(m.add_template_account_id);
+    templateSel.addEventListener('change', () => { summary.show(Number(templateSel.value)); changeTemplate(m, grantSw, templateSel); });
+    const concIn = h('input', {
+      class: 'input conc-input', type: 'number', min: '1', max: '100', step: '1', inputmode: 'numeric', autocomplete: 'off',
+      value: String(Number.isSafeInteger(m.add_concurrency) ? m.add_concurrency : DEFAULT_CONCURRENCY),
+      'aria-label': `${m.email} 添加的账号的并发`, title: '这个成员添加的新账号的并发（1 到 100）', dataset: { ctl: 'concurrency' },
+    });
+    concIn.addEventListener('change', () => changeConcurrency(m, concIn));
+    concIn.addEventListener('input', () => concIn.removeAttribute('aria-invalid'));
 
     const tr = h('tr', { dataset: { id: String(m.id) } },
       memberCell,
@@ -150,11 +165,12 @@ export function renderMembers(container, ctx) {
         h('button', { type: 'button', class: 'btn btn-sm', text: '分配账号', 'aria-label': `给 ${m.email} 分配账号`, dataset: { ctl: 'assign' }, onclick: () => assign(m) }),
       )),
       h('td', { 'data-label': COLS[4] }, h('div', { class: 'cell-stack' },
-        h('span', { class: 'cell-line switch-wrap' }, grantSw, h('span', { class: 'sw-text', text: m.can_add_accounts ? '已允许' : '未允许' }), h('span', { class: 'quiet mono', text: `已添加 ${(m.authorized_account_ids || []).length} 个` })),
-        noteSlot('grant'),
+        h('span', { class: 'cell-line switch-wrap' }, grantSw, h('span', { class: 'sw-text', text: m.can_add_accounts ? '已允许' : '未允许' })),
+        noteSlot('grant', `已添加 ${(m.authorized_account_ids || []).length} 个`),
       )),
-      h('td', { 'data-label': COLS[5] }, h('div', { class: 'cell-stack' }, templateSel, noteSlot('template'))),
-      h('td', { class: 'td-menu', 'data-label': COLS[6] }, more.el),
+      h('td', { 'data-label': COLS[5] }, h('div', {}, h('div', { class: 'cell-stack' }, templateSel, noteSlot('template')), summary.el)),
+      h('td', { 'data-label': COLS[6] }, h('div', { class: 'cell-stack conc-cell' }, concIn, noteSlot('concurrency'))),
+      h('td', { class: 'td-menu', 'data-label': COLS[7] }, more.el),
     );
     const old = rows.get(m.id);
     if (old && old.parentNode) old.replaceWith(tr);
@@ -291,6 +307,34 @@ export function renderMembers(container, ctx) {
     sw.setAttribute('aria-checked', String(next));
     sw.parentNode.querySelector('.sw-text').textContent = next ? '已允许' : '未允许';
     return saveGrant(m, patch, sw, sel, 'grant');
+  }
+
+  /** "并发" is saved by itself as soon as the field is left or Enter is pressed, whether or not adding is allowed. */
+  async function changeConcurrency(m, input) {
+    const raw = input.value.trim();
+    const n = Number(raw);
+    if (!/^\d+$/.test(raw) || n < 1 || n > 100) {
+      input.setAttribute('aria-invalid', 'true');
+      rowNote(m.id, 'concurrency', CONCURRENCY_RANGE, false);
+      return;
+    }
+    if (n === m.add_concurrency) { input.value = String(n); return; }
+    const held = document.activeElement === input;
+    input.disabled = true;
+    input.setAttribute('aria-busy', 'true');
+    let note = ['已保存', true];
+    try {
+      const { member } = await Api.updateMember(m.id, { add_concurrency: n });
+      if (!alive) return;
+      replaceMember(member);
+    } catch (err) {
+      if (!alive) return;
+      const current = members.find((x) => x.id === m.id);
+      if (current) replaceMember(current); // back to what the server last told us
+      note = err.status === 401 ? null : [`没保存：${err.message}`, false];
+    }
+    if (note) rowNote(m.id, 'concurrency', ...note);
+    if (held) rows.get(m.id)?.querySelector('[data-ctl="concurrency"]')?.focus();
   }
 
   function changeTemplate(m, sw, sel) {

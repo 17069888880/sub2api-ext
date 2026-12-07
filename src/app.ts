@@ -4,7 +4,15 @@ import { groupsOf, settled, toAdminRow, toMemberRow, toRevealedRow, type MergedA
 import { Db, MAX_ASSIGNED_ACCOUNTS, MAX_ATTEMPTS_PER_EMAIL, MAX_ATTEMPTS_PER_IP, type MemberRecord } from './db.ts';
 import { GatewayClient, GatewayError, type FetchFn } from './gateway.ts';
 import { HttpError, json, errorResponse, readJson, Router, MSG } from './http.ts';
-import { OAUTH_GATEWAY_TIMEOUT_MS, canAddAccounts, isAccountId, oauthKey, registerOauthRoutes, requireSuitableTemplate } from './oauth.ts';
+import {
+  OAUTH_GATEWAY_TIMEOUT_MS,
+  canAddAccounts,
+  concurrencyChoice,
+  isAccountId,
+  oauthKey,
+  registerOauthRoutes,
+  requireSuitableTemplate,
+} from './oauth.ts';
 import {
   COOKIE_NAME,
   PENDING_COOKIE,
@@ -341,6 +349,8 @@ const router = new Router<Ctx>()
     if (body.can_add_accounts !== undefined && typeof body.can_add_accounts !== 'boolean') throw new HttpError(400, MSG.badRequest);
     const template = body.add_template_account_id as number | null | undefined;
     if (template !== undefined && template !== null && !isAccountId(template)) throw new HttpError(400, MSG.accountIdsInvalid);
+    // The concurrency of the accounts this member adds; it may be set whether or not the permission is on.
+    const addConcurrency = concurrencyChoice(body.add_concurrency);
     const enabled = body.enabled as boolean | undefined;
     const resetBinding = body.reset_binding === true;
     const canAdd = body.can_add_accounts as boolean | undefined;
@@ -352,12 +362,20 @@ const router = new Router<Ctx>()
     const nextTemplate = template === undefined ? m.add_template_account_id : template;
     if ((canAdd ?? m.can_add_accounts === 1) && nextTemplate === null) throw new HttpError(400, MSG.templateRequired);
     if (isAccountId(template) && template !== m.add_template_account_id) await requireSuitableTemplate(ctx, template);
-    await ctx.db.updateMember(id, { note, enabled, resetBinding, canAddAccounts: canAdd, addTemplateAccountId: template }, ctx.now());
+    await ctx.db.updateMember(id, { note, enabled, resetBinding, canAddAccounts: canAdd, addTemplateAccountId: template, addConcurrency }, ctx.now());
     if (enabled === false || resetBinding) await ctx.db.revokeMemberSessions(m.email);
     await ctx.db.audit(
       admin.email,
       'member.update',
-      { id, note, enabled, reset_binding: resetBinding || undefined, can_add_accounts: canAdd, add_template_account_id: template },
+      {
+        id,
+        note,
+        enabled,
+        reset_binding: resetBinding || undefined,
+        can_add_accounts: canAdd,
+        add_template_account_id: template,
+        add_concurrency: addConcurrency,
+      },
       ctx.now(),
     );
     return json({ member: await ctx.db.member(id) });

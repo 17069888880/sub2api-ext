@@ -44,6 +44,8 @@ export const MSG = {
   templateNoGroups: '参照账号没有加入任何分组，添加的新账号将不会被调度，请换一个参照账号。',
   templateUnusableMember: '参照账号已不可用，请联系管理员重新设置。',
   templateUnusableAdmin: '参照账号已不可用，请换一个参照账号。',
+  concurrencyInvalid: '并发需要是 1 到 100 之间的整数',
+  accountNotFound: '账号不存在',
   proxyRequired: '请填写代理，或选择不使用代理。（如果页面没有代理选项，请刷新页面）',
   proxyInvalid: '代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。',
   proxyInternal: '代理地址不能是本机或内网地址。',
