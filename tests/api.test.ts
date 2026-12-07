@@ -261,6 +261,7 @@ test('member management CRUD and assignment', async () => {
     account_ids: [],
     can_add_accounts: false,
     add_template_account_id: null,
+    add_concurrency: 4,
     authorized_account_ids: [],
   });
   const id = c.body.member.id;

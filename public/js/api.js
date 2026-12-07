@@ -83,4 +83,6 @@ export const Api = {
   oauthCancel: (flow_id) => api('POST', '/api/oauth/anthropic/cancel', { flow_id }),
   /** proxy: protocol://[user[:password]@]host:port. Answers { ok, latency_ms?, ip?, country?, region?, city?, reason? }. */
   oauthProxyTest: (proxy) => api('POST', '/api/oauth/anthropic/proxy-test', { proxy }),
+  /** What a new account would take from this template: { id, name, suitable, reason?, groups, priority, rate_multiplier, load_factor, settings }. */
+  templateSummary: (id) => api('GET', `/api/admin/oauth/template/${encodeURIComponent(id)}`),
 };

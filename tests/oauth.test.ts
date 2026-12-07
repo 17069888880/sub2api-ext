@@ -149,7 +149,7 @@ test('an allowed member adds an account: settings come from the template and the
     credentials: { ...SETTINGS_IN_CREDENTIALS, ...tokens('uuid-new', NEW_EMAIL) },
     extra: { ...SETTINGS_IN_EXTRA, org_uuid: 'org-new', account_uuid: 'uuid-new', email_address: NEW_EMAIL },
     group_ids: [2, 5],
-    concurrency: 3,
+    concurrency: 4, // the member's own number (the default), not the template's 3
     priority: 20,
     rate_multiplier: 1.5,
     load_factor: 4,
@@ -219,7 +219,7 @@ test('an admin adds an account with a template of their choice; nothing is linke
     credentials: tokens('uuid-new', NEW_EMAIL),
     extra: { org_uuid: 'org-new', account_uuid: 'uuid-new', email_address: NEW_EMAIL },
     group_ids: [9],
-    concurrency: 5,
+    concurrency: 4, // the default when the admin names none; the template's is 5
   });
   assert.equal(t.rows('SELECT COUNT(*) AS n FROM member_accounts')[0].n, 0);
   assert.deepEqual([t.flow(s.body.flow_id).member_id, t.flow(s.body.flow_id).state, t.flow(s.body.flow_id).account_id], [null, 'done', 1000]);
@@ -879,7 +879,7 @@ test('isSameClaudeAccount and buildAccountPayload', () => {
   assert.ok(!same({ account_uuid: 5, email_address: null }, { extra: { account_uuid: 5, email_address: null } }));
 
   // Values are copied as they are (false, 0, '' and null included); absent keys stay absent.
-  const payload = buildAccountPayload({
+  const input = {
     name: 'n',
     notes: 'x',
     tokens: { access_token: 'a', org_uuid: '', account_uuid: 'u' },
@@ -893,7 +893,11 @@ test('isSameClaudeAccount and buildAccountPayload', () => {
       extra: { base_rpm: 0, custom_base_url: '', tls_fingerprint_profile_id: null, unknown_setting: true },
     },
     proxyId: null,
-  });
+  };
+  // The concurrency is the flow's own; only a flow that has none takes the template's.
+  assert.equal(buildAccountPayload({ ...input, concurrency: 7 }).concurrency, 7, 'the concurrency of the flow');
+  assert.equal('concurrency' in buildAccountPayload({ ...input, concurrency: null, template: { id: 1 } }), false, 'none anywhere: left to the gateway');
+  const payload = buildAccountPayload({ ...input, concurrency: null });
   assert.deepEqual(payload, {
     name: 'n',
     notes: 'x',
@@ -933,7 +937,7 @@ test('a new account is in its owner\'s list at once, before the gateway could be
   const row = after.body.accounts[1];
   assert.deepEqual(
     [row.name, row.email, row.platform, row.type, row.status, row.capacity, row.usage],
-    [done.body.account.name, 'Ne***@c***.test', 'anthropic', 'oauth', 'active', { current: null, max: 3 }, null],
+    [done.body.account.name, 'Ne***@c***.test', 'anthropic', 'oauth', 'active', { current: null, max: 4 }, null],
   );
   assert.deepEqual(row.group_ids, [2, 5], 'the row is in the groups of the template, each once and in order');
   assert.deepEqual(after.body.groups, [{ id: 5, name: 'five' }, { id: 9, name: 'nine' }, { id: 2, name: 'two' }], 'and the member is now told their names');
@@ -947,7 +951,7 @@ test('a new account is in its owner\'s list at once, before the gateway could be
   await t.settle();
   const fresh = await list();
   assert.equal(fresh.body.refreshing, false);
-  assert.deepEqual(fresh.body.accounts.map((a: { id: number; capacity: unknown }) => [a.id, a.capacity]), [[13, { current: null, max: 5 }], [done.body.account.id, { current: 1, max: 3 }]]);
+  assert.deepEqual(fresh.body.accounts.map((a: { id: number; capacity: unknown }) => [a.id, a.capacity]), [[13, { current: null, max: 5 }], [done.body.account.id, { current: 1, max: 4 }]]);
   assert.deepEqual(fresh.body.accounts.map((a: { group_ids: number[] }) => a.group_ids), [[9], [2, 5]], 'the gateway says the same about the groups');
 });
 

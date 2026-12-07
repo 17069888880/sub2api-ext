@@ -10,7 +10,7 @@
 // account whose create call never answered, or whose link was never written, is found again by
 // that id instead of being lost or created twice.
 
-import { maskEmail, maskName, mergeAccount, type MergedAccount } from './accounts.ts';
+import { maskEmail, maskName, mergeAccount, normalizeGroupIds, type MergedAccount } from './accounts.ts';
 import type { Authed, Ctx, Env } from './app.ts';
 import {
   MAX_AUTHORIZED_ACCOUNTS,
@@ -111,15 +111,29 @@ function pick(from: unknown, keys: string[]): Record<string, unknown> {
   return out;
 }
 
+// The concurrency of an added account is a number of its own (it used to be the template's).
+export const DEFAULT_ADD_CONCURRENCY = 4;
+export const MAX_ADD_CONCURRENCY = 100;
+export const isConcurrency = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= MAX_ADD_CONCURRENCY;
+
+// A concurrency as a request names it: undefined when it says nothing, else a whole number from 1 to 100.
+export function concurrencyChoice(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!isConcurrency(raw)) throw new HttpError(400, MSG.concurrencyInvalid);
+  return raw;
+}
+
 // The body of the gateway's create call: the token answer as credentials, the Claude account's
 // identity in `extra`, and the template's settings around them. `proxyId` is the one the link
 // was generated with, so all three gateway calls of a flow go through the same proxy.
+// `concurrency` is the flow's; only a flow from before it had one (null) takes the template's.
 export function buildAccountPayload(o: {
   name: string;
   notes: string;
   tokens: OauthTokens;
   template: GatewayAccountDetail;
   proxyId: number | null;
+  concurrency: number | null;
 }): Record<string, unknown> {
   const t = o.template;
   const identity: Record<string, unknown> = {};
@@ -133,11 +147,36 @@ export function buildAccountPayload(o: {
     extra: { ...pick(t.extra, TEMPLATE_EXTRA_KEYS), ...identity },
     group_ids: Array.isArray(t.group_ids) ? t.group_ids : [],
   };
-  for (const k of ['concurrency', 'priority', 'rate_multiplier', 'load_factor'] as const) {
+  for (const k of ['priority', 'rate_multiplier', 'load_factor'] as const) {
     if (typeof t[k] === 'number') payload[k] = t[k];
   }
+  const concurrency = accountConcurrency(o.concurrency, t);
+  if (concurrency !== null) payload.concurrency = concurrency;
   if (o.proxyId !== null) payload.proxy_id = o.proxyId;
   return payload;
+}
+
+// The concurrency a flow's account gets: the flow's own, or for a flow without one the template's.
+const accountConcurrency = (ofFlow: number | null, template: GatewayAccountDetail): number | null =>
+  ofFlow ?? (typeof template.concurrency === 'number' ? template.concurrency : null);
+
+// What a new account would take from this account as its template, for an admin choosing one:
+// which groups, the three numbers, and which of the copied settings it has (their names; never a
+// value, never credentials, and nothing about its proxy or its concurrency, which are not copied).
+export function templateSummary(a: GatewayAccountDetail, groupNames: Map<number, string>) {
+  const problem = templateProblem(a);
+  const number = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    id: a.id,
+    name: typeof a.name === 'string' ? a.name : '',
+    suitable: problem === null,
+    reason: problem === 'groups' ? MSG.templateNoGroups : problem ? MSG.templateUnsuitable : undefined,
+    groups: normalizeGroupIds(a.group_ids).map((id) => ({ id, name: groupNames.get(id) ?? `#${id}` })),
+    priority: number(a.priority),
+    rate_multiplier: number(a.rate_multiplier),
+    load_factor: number(a.load_factor),
+    settings: [...Object.keys(pick(a.extra, TEMPLATE_EXTRA_KEYS)), ...Object.keys(pick(a.credentials, TEMPLATE_CREDENTIAL_KEYS))],
+  };
 }
 
 // The notes of an account added here name the flow that created it (a flow id is not a secret).
@@ -245,26 +284,31 @@ async function start(ctx: Ctx, { session, member }: Authed): Promise<Response> {
   if (!canAddAccounts(ctx.env, member)) throw new HttpError(403, MSG.oauthNotAllowed);
 
   // The proxy of the new account is chosen by whoever adds it, admin or member; it is checked
-  // before anything else is done. A member's template is the one the admin chose: of a member's
-  // body only `proxy` is read.
+  // before anything else is done. A member's template and concurrency are the ones the admin
+  // set for that member: of a member's body only `proxy` is read. An admin names the template
+  // and may name the concurrency.
   const body = await readJson(ctx.request);
   const proxy = proxyChoice(body.proxy);
   let templateId: number;
+  let concurrency: number;
   if (member) {
     templateId = member.add_template_account_id!;
+    concurrency = isConcurrency(member.add_concurrency) ? member.add_concurrency : DEFAULT_ADD_CONCURRENCY;
     if ((await ctx.db.authorizedCount(member.id)) >= MAX_AUTHORIZED_ACCOUNTS) throw new HttpError(409, MSG.oauthTooManyAccounts);
   } else {
     const raw = body.template_account_id;
     if (raw === undefined || raw === null) throw new HttpError(400, MSG.templateRequired);
     if (!isAccountId(raw)) throw new HttpError(400, MSG.accountIdsInvalid);
     templateId = raw;
+    concurrency = concurrencyChoice(body.concurrency) ?? DEFAULT_ADD_CONCURRENCY;
   }
 
   // The attempt is written down and a slot for the link is taken before the gateway is called.
+  // The slot already holds the concurrency: the account gets it when the flow is finished.
   const now = ctx.now();
   const flowId = crypto.randomUUID();
   const slot = await ctx.db.reserveOauthFlow(
-    { id: flowId, uid: session.uid, email: session.email, memberId: member?.id ?? null, templateAccountId: templateId },
+    { id: flowId, uid: session.uid, email: session.email, memberId: member?.id ?? null, templateAccountId: templateId, concurrency },
     now,
   );
   // A request whose client went away may be cancelled at any await. The rest is handed to
@@ -611,7 +655,7 @@ async function completeFlow(
     const name = givenName || email?.slice(0, MAX_NAME_LENGTH) || `claude-${flow.id.slice(0, 8)}`;
     const answer = await createAccount(
       gw,
-      buildAccountPayload({ name, notes: accountNotes(session.email, flow.id), tokens, template, proxyId: flow.proxy_id }),
+      buildAccountPayload({ name, notes: accountNotes(session.email, flow.id), tokens, template, proxyId: flow.proxy_id, concurrency: flow.concurrency }),
       ctx.oauthRetryDelayMs,
     );
     let created = answer?.ok ? { id: answer.id, name: answer.name } : null;
@@ -641,7 +685,7 @@ async function completeFlow(
         email,
         platform: 'anthropic',
         type: 'oauth',
-        capacity: { current: null, max: typeof template.concurrency === 'number' ? template.concurrency : 0 },
+        capacity: { current: null, max: accountConcurrency(flow.concurrency, template) ?? 0 }, // what the create call was sent
         status: 'active',
         status_until: null,
         schedulable: true,
@@ -705,5 +749,18 @@ export function registerOauthRoutes(router: Router<Ctx>, requireSession: (ctx: C
     .on('POST', '/api/oauth/anthropic/finish', async (ctx) => finish(ctx, await requireSession(ctx)))
     .on('GET', '/api/oauth/anthropic/pending', async (ctx) => pending(ctx, await requireSession(ctx)))
     .on('POST', '/api/oauth/anthropic/cancel', async (ctx) => cancel(ctx, await requireSession(ctx)))
-    .on('POST', '/api/oauth/anthropic/proxy-test', async (ctx) => proxyTest(ctx, await requireSession(ctx)));
+    .on('POST', '/api/oauth/anthropic/proxy-test', async (ctx) => proxyTest(ctx, await requireSession(ctx)))
+    .on('GET', '/api/admin/oauth/template/:id', async (ctx, p) => templateInfo(ctx, await requireSession(ctx), p.id));
+}
+
+// For an admin choosing a template: what a new account would take from that account. The names
+// of its groups come from the stored account list ("#<id>" for one that list does not know).
+async function templateInfo(ctx: Ctx, { session }: Authed, rawId: string): Promise<Response> {
+  if (session.role !== 'admin') throw new HttpError(403, MSG.adminOnly);
+  if (!ctx.gwOauth) throw new HttpError(503, MSG.oauthDisabled);
+  const id = Number(rawId);
+  if (!/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(id)) throw new HttpError(404, MSG.accountNotFound);
+  const [account, stored] = await Promise.all([ctx.gwOauth.account(id), ctx.snapshots.read().catch(() => null)]);
+  if (!account) throw new HttpError(404, MSG.accountNotFound);
+  return json(templateSummary(account, new Map(stored?.snap.groups.map((g) => [g.id, g.name]))));
 }

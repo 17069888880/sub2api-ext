@@ -101,6 +101,14 @@ ALTER TABLE oauth_flows ADD COLUMN auth_url TEXT;      -- the link, so a pending
 ALTER TABLE oauth_flows ADD COLUMN proxy_label TEXT;   -- '<protocol>://<host>:<port>' without credentials; NULL = no proxy
 ```
 
+Added by `migrations/0007_add_concurrency.sql`: the concurrency of an added account is a number of its own,
+no longer the template's.
+
+```sql
+ALTER TABLE members ADD COLUMN add_concurrency INTEGER NOT NULL DEFAULT 4;  -- concurrency of the accounts this member adds
+ALTER TABLE oauth_flows ADD COLUMN concurrency INTEGER;                      -- decided at start; NULL on flows started before this change
+```
+
 `member_accounts.source` is `authorized` for an account the member added themselves and `assigned` for one an
 admin gave them. Replacing a member's set (`PUT /api/admin/members/:id/accounts`) keeps the rows that stay as
 they are, deletes the ones that left the set and inserts the new ones as `assigned`.
@@ -128,15 +136,16 @@ they are, deletes the ones that left the set and inserts the new ones as `assign
 | `GET /api/accounts` | member, admin | `?reveal=1` (optional; honoured for an admin only: rows then carry name and email in full; ignored for a member) | `200 { accounts: AccountRow[], groups: GroupRow[], updated_at, usage_updated_at, refreshing }` — a member gets only their own accounts (assigned or added by them), masked; an admin gets all accounts, masked too |
 | `GET /api/admin/members` | admin | — | `200 { members: Member[] }` |
 | `POST /api/admin/members` | admin | `{ email, note? }` | `200 { member }`; `409` if the email exists |
-| `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding?, can_add_accounts?: boolean, add_template_account_id?: number \| null }` | `200 { member }`; `400` for the permission without a template or a template that is not suitable; `503` when a template has to be checked and no OAuth key is configured |
+| `PUT /api/admin/members/:id` | admin | `{ note?, enabled?, reset_binding?, can_add_accounts?: boolean, add_template_account_id?: number \| null, add_concurrency?: integer 1-100 }` | `200 { member }`; `400` for the permission without a template, a template that is not suitable, or a concurrency out of range; `503` when a template has to be checked and no OAuth key is configured |
 | `DELETE /api/admin/members/:id` | admin | — | `200 { ok: true }` |
 | `PUT /api/admin/members/:id/accounts` | admin | `{ account_ids: number[] }` (replaces the whole set) | `200 { member }` |
 | `GET /api/admin/accounts` | admin | — | `200 { accounts: AdminAccountRow[], groups: GroupRow[], updated_at, refreshing }` — every gateway account, for the assignment picker |
-| `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ proxy, template_account_id }`; member: `{ proxy }` (the template comes from the member row; a body value for it is ignored). `proxy` is required: a proxy URL string, or `null` for no proxy | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
+| `POST /api/oauth/anthropic/start` | users who may add accounts | admin: `{ proxy, template_account_id, concurrency? }` (`concurrency`: integer 1-100, 4 when absent); member: `{ proxy }` (template and concurrency come from the member row; body values for them are ignored). `proxy` is required: a proxy URL string, or `null` for no proxy | `200 { flow_id, auth_url, expires_at }` (`expires_at` in ms); `400` `403` `409` `429` `502` `503`, see below |
 | `POST /api/oauth/anthropic/finish` | the user who started the flow | `{ flow_id, code, name? }` | `200 { account: { id, name, email } }` — name and email masked like every member row; `400` `403` `409` `500` `502` `503`, see below. An error after which the flow cannot be used any more is `{ error, flow_ended: true }` |
 | `GET /api/oauth/anthropic/pending` | any session | — | `200 { flows: PendingFlow[] }`: the caller's own links that can still be finished, newest first |
 | `POST /api/oauth/anthropic/cancel` | the user who started the flow | `{ flow_id }` | `200 { ok: true }`; `400 { error, flow_ended: true }` when it is not the caller's pending flow |
 | `POST /api/oauth/anthropic/proxy-test` | users who may add accounts | `{ proxy }` (a proxy URL string) | `200 ProxyTestResult`; `400` `403` `429` `502` `503`, see below |
+| `GET /api/admin/oauth/template/:id` | admin | — | `200 TemplateSummary`: what a new account would take from this gateway account as its template; `404` no such account; `502` gateway trouble; `503` no OAuth key configured |
 
 Both account routes answer from the stored snapshot (see "Account snapshot" below): `updated_at` is the ISO time
 the account list was fetched from the gateway, `usage_updated_at` the ISO time usage last arrived (`null` until it
@@ -179,7 +188,16 @@ type Member = {
   account_ids: number[];
   can_add_accounts: boolean;               // may add Anthropic accounts by OAuth
   add_template_account_id: number | null;  // gateway account whose settings a new account copies
+  add_concurrency: number;                 // concurrency of the accounts this member adds (1-100, 4 unless set)
   authorized_account_ids: number[];        // the subset of account_ids the member added themselves
+};
+type TemplateSummary = {
+  id: number; name: string;                    // the gateway account, name in full (admins only)
+  suitable: boolean;                           // whether it can be a template
+  reason?: string;                             // only when not: the message for "not Anthropic OAuth" or "in no group"
+  groups: { id: number; name: string }[];      // its groups, each once, by id; "#<id>" when the stored account list has no name for one
+  priority: number | null; rate_multiplier: number | null; load_factor: number | null;
+  settings: string[];                          // which of the copied setting keys it has: names only, never a value
 };
 type PendingFlow = {
   flow_id: string;
@@ -212,7 +230,7 @@ Settings of the new account come from a **template account**: an existing gatewa
 account would never be scheduled, or the gateway would put it in its default group). An admin names it in
 each `start`; for a member it is `members.add_template_account_id`. Copied from the template:
 
-- top level: `concurrency`, `priority`, `rate_multiplier`, `group_ids`, `load_factor` (only when present)
+- top level: `priority`, `rate_multiplier`, `group_ids`, `load_factor` (only when present)
 - from `extra`, only these keys when present: `base_rpm`, `rpm_strategy`, `rpm_sticky_buffer`,
   `user_msg_queue_mode`, `enable_tls_fingerprint`, `tls_fingerprint_profile_id`, `session_id_masking_enabled`,
   `window_cost_limit`, `window_cost_sticky_reserve`, `max_sessions`, `session_idle_timeout_minutes`,
@@ -220,7 +238,18 @@ each `start`; for a member it is `members.add_template_account_id`. Copied from 
 - from `credentials`, only these keys when present: `model_mapping`, `intercept_warmup_requests`,
   `temp_unschedulable_enabled`, `temp_unschedulable_rules`
 
-These are read from the template when the account is created.
+These are read from the template when the account is created. `GET /api/admin/oauth/template/:id` tells an
+admin what that comes to for a given account (see below).
+
+**The concurrency is not copied.** It is a number of its own, a whole number from 1 to 100:
+
+- for a member, `members.add_concurrency`, which an admin sets (4 unless set); what a member's request says
+  about it is not read, as with the template;
+- for an admin, `concurrency` in the body of `start`, 4 when absent.
+
+`start` stores it on the flow (`oauth_flows.concurrency`), and `finish` creates the account with the flow's
+number, so a link keeps the number it was made with even when the member's setting changes meanwhile. Only a
+flow from before migration 0007, which has none, still takes the template's `concurrency`.
 
 **The proxy is not copied.** Accounts sharing a proxy is what the owner wants to avoid, so the template's
 `proxy_id` is never used. Whoever adds the account, admin or member, names the proxy in `start`, or says
@@ -254,8 +283,8 @@ explicitly that there is none:
 
 ### `POST /api/oauth/anthropic/start`
 
-Body: `{ proxy, template_account_id }` from an admin, `{ proxy }` from a member (of a member's body only
-`proxy` is read). Checks, in this order:
+Body: `{ proxy, template_account_id, concurrency? }` from an admin, `{ proxy }` from a member (of a member's
+body only `proxy` is read). Checks, in this order:
 
 | Status | When | Message |
 |---|---|---|
@@ -265,6 +294,7 @@ Body: `{ proxy, template_account_id }` from an admin, `{ proxy }` from a member 
 | 400 | `proxy` is not `null` and not a proxy in the form above | 代理格式不正确，请按「协议://用户名:密码@主机:端口」填写，协议支持 http、https、socks5、socks5h。 |
 | 400 | the proxy's host is obviously internal | 代理地址不能是本机或内网地址。 |
 | 400 | admin: `template_account_id` missing (请先选择参照账号) or not a positive integer (账号 ID 无效) | |
+| 400 | admin: `concurrency` is there and not a whole number from 1 to 100 | 并发需要是 1 到 100 之间的整数 |
 | 409 | member: already has 50 accounts with source `authorized` | 每个成员最多添加 50 个账号，如需更多请联系管理员。 |
 | 429 | this gateway user, in the last hour, already has 10 links issued, or already made 60 attempts (starts and proxy tests together) | 生成授权链接的次数过多，请 1 小时后再试。 |
 | 409 | the template does not exist, is not `anthropic` / `oauth`, or is in no group | member: 参照账号已不可用，请联系管理员重新设置。 admin: 参照账号已不可用，请换一个参照账号。 |
@@ -284,8 +314,8 @@ count, so parallel requests cannot exceed them:
 
 From the moment the slot is taken the rest of the request is also handed to `waitUntil`, so the slot is given
 back even when the browser goes away. On success the flow is stored as `pending` with
-`expires_at = created_at + 25 min`, its link (`auth_url`) and the proxy's label, so it can be listed again
-(`pending`); rows older than 7 days are deleted, and `oauth.start` is audited
+`expires_at = created_at + 25 min`, the concurrency its account will get, its link (`auth_url`) and the
+proxy's label, so it can be listed again (`pending`); rows older than 7 days are deleted, and `oauth.start` is audited
 (`flow_id`, `member_id`, `template_account_id`, `proxy`: `"<protocol>://<host>:<port>"` without credentials or
 `"none"`, `proxy_id`: the gateway's id or `null`).
 
@@ -355,7 +385,9 @@ time; when the exchange does not work out, the other two answers are not waited 
   list is read while the exchange runs, it is read again when another flow for the same identity was claimed
   in the last 10 minutes and the first reading shows no such account: that flow's account may have appeared
   only afterwards.
-- **Create.** `notes` is `由 <user email> 通过扩展后台授权添加（流程 <flow id>）`. A fresh UUID is sent as
+- **Create.** `concurrency` is the flow's (the template's only for a flow that has none, see "The concurrency
+  is not copied"); the row put into the stored account list shows the same number as `capacity.max`.
+  `notes` is `由 <user email> 通过扩展后台授权添加（流程 <flow id>）`. A fresh UUID is sent as
   `Idempotency-Key`; after a network error or a 5xx the call is repeated once with the same key, and while
   the gateway answers `IDEMPOTENCY_IN_PROGRESS` / `IDEMPOTENCY_RETRY_BACKOFF` it is asked again up to 5 times.
   `confirm_mixed_channel_risk` is never sent.
@@ -455,6 +487,31 @@ gateway test it, and answers `200 ProxyTestResult`. No flow and no link is made.
   `503` when no OAuth key is configured, `502` when the gateway cannot be reached. A request that repeats
   the stored id is not checked again, so the permission can always be switched off.
 - Changing a member's template makes the links that member already has void (see the claim in `finish`).
+- `add_concurrency` is a whole number from 1 to 100; anything else (`null` included) is `400`
+  并发需要是 1 到 100 之间的整数. It can be set whether or not `can_add_accounts` is on. A link the member
+  already has keeps the number it was made with.
+
+### What a template contributes (`GET /api/admin/oauth/template/:id`)
+
+For an admin choosing a template: the Worker reads the gateway account with the OAuth key and answers a
+`TemplateSummary`, which says what a new account would take from it.
+
+- `suitable` / `reason`: whether it can be a template at all, with the same two messages the member settings
+  use (not an Anthropic OAuth account; in no group). The other fields are filled in either case.
+- `groups`: the account's groups, each once, in id order. The names come from the stored account list
+  (`snapshots`); a group that list does not know, or every group while no list is stored yet, is named `#<id>`.
+- `priority`, `rate_multiplier`, `load_factor`: the number, or `null` when the account has none.
+- `settings`: which of the copied setting keys the account has (the `extra` keys, then the `credentials` keys,
+  in the order listed under "Adding an account by OAuth"). A key counts when it is there, whatever its value.
+  Only the names are returned: never a value, nothing else of `credentials`, and nothing about the account's
+  proxy or concurrency, which a new account does not take.
+
+| Status | When | Message |
+|---|---|---|
+| 403 | not an admin | 仅管理员可以执行此操作 |
+| 503 | no OAuth key is configured | 添加账号功能尚未开启，请联系管理员。 |
+| 404 | the gateway has no such account, or `:id` is not a positive integer | 账号不存在 |
+| 502 | the gateway cannot be reached or answers with an error | 暂时无法获取账号数据，请稍后重试。 |
 
 ## Gateway API used (via `GATEWAY_BASE_URL`, header `x-api-key: GATEWAY_ADMIN_KEY`)
 
@@ -515,7 +572,8 @@ Response envelope: `{ code, message, reason?, data }`; HTTP 200 with `code === 0
 - `POST /api/v1/admin/accounts` with header `Idempotency-Key: <uuid>`, body
   `{ name, notes, platform: "anthropic", type: "oauth", credentials: { ...exchange data, template settings },
   extra: { org_uuid, account_uuid, email_address, template settings }, proxy_id?, concurrency, priority,
-  rate_multiplier, load_factor?, group_ids }` → `data: { id, name, ... }`. A repeat with the same key while the
+  rate_multiplier, load_factor?, group_ids }` (`concurrency` and `proxy_id` are the flow's, the rest the
+  template's) → `data: { id, name, ... }`. A repeat with the same key while the
   first call is still being worked on answers `409` with reason `IDEMPOTENCY_IN_PROGRESS`; it is asked again a few times.
   One refusal comes without the envelope: HTTP `409` with `{ "error": "mixed_channel_warning", "message": "..." }`,
   when the groups mix accounts of different channels and the gateway wants that confirmed
